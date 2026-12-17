@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SQL 评审报告 · {{REQUIREMENT_ID}}</title>
+<style>
+  :root {
+    --ink: #172033;
+    --muted: #667085;
+    --line: #e4e7ec;
+    --canvas: #f5f7fa;
+    --card: #ffffff;
+    --navy: #22324d;
+    --red: #c4320a;
+    --red-bg: #fff1ed;
+    --orange: #b54708;
+    --orange-bg: #fffaeb;
+    --blue: #175cd3;
+    --blue-bg: #eff8ff;
+    --purple: #6941c6;
+    --purple-bg: #f4f3ff;
+    --green: #067647;
+    --green-bg: #ecfdf3;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: clamp(10px, 2vw, 32px);
+    background: var(--canvas);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+    line-height: 1.65;
+  }
+  .report {
+    max-width: 1600px;
+    margin: 0 auto;
+    overflow-wrap: anywhere;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: 0 8px 28px rgba(16, 24, 40, .08);
+  }
+  header {
+    padding: 30px 36px;
+    color: #fff;
+    background: var(--navy);
+  }
+  header h1 { margin: 0; font-size: 28px; }
+  header p { margin: 6px 0 0; color: #d0d5dd; }
+  main { padding: 32px 36px 40px; }
+  section { margin-bottom: 36px; }
+  section:last-child { margin-bottom: 0; }
+  h2 {
+    margin: 0 0 16px;
+    padding-bottom: 10px;
+    font-size: 20px;
+    border-bottom: 2px solid var(--line);
+  }
+  h3 { margin: 24px 0 12px; font-size: 17px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 12px 14px; border: 1px solid var(--line); text-align: left; }
+  th { width: 150px; background: #f9fafb; color: var(--muted); }
+  .summary-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .summary-card {
+    flex: 1 1 120px;
+    min-width: 0;
+    padding: 14px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: #f9fafb;
+  }
+  .summary-card .summary-label { display: block; color: var(--muted); font-size: 13px; }
+  .summary-card strong { display: block; margin-top: 4px; font-size: 26px; }
+  .summary-card.blocker { background: var(--red-bg); color: var(--red); }
+  .summary-card.major, .summary-card.advice { background: var(--orange-bg); color: var(--orange); }
+  .summary-card.minor { background: var(--blue-bg); color: var(--blue); }
+  .summary-card.manual { background: var(--purple-bg); color: var(--purple); }
+  .badge { flex: none; max-width: 100%; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+  .badge.blocker { background: var(--red-bg); color: var(--red); }
+  .badge.major { background: var(--orange-bg); color: var(--orange); }
+  .badge.minor { background: var(--blue-bg); color: var(--blue); }
+  .badge.manual { background: var(--purple-bg); color: var(--purple); }
+  .location {
+    margin-top: 10px;
+    color: var(--muted);
+    font: 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  pre {
+    margin: 5px 0 0;
+    padding: 12px;
+    white-space: pre-wrap;
+    background: #f9fafb;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .empty { color: var(--muted); }
+  .conclusion {
+    padding: 18px;
+    border-radius: 10px;
+    font-size: 18px;
+    font-weight: 700;
+  }
+  .conclusion.fail { background: var(--red-bg); color: var(--red); }
+  .conclusion.pause { background: var(--purple-bg); color: var(--purple); }
+  .conclusion.advice { background: var(--orange-bg); color: var(--orange); }
+  .conclusion.pass { background: var(--green-bg); color: var(--green); }
+  footer {
+    padding: 18px 36px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    background: #f9fafb;
+    font-size: 13px;
+    text-align: center;
+  }
+  @media (max-width: 760px) {
+    header, main { padding: 22px 18px; }
+    .summary-grid { gap: 8px; }
+    th { width: 110px; }
+  }
+  @media (max-width: 540px) {
+    body { font-size: 15px; }
+    header, main, footer { padding: 18px 14px; }
+    header h1 { font-size: 23px; }
+    header p { font-size: 14px; }
+    section { margin-bottom: 24px; }
+    h2 { font-size: 18px; margin-bottom: 12px; }
+    h3 { font-size: 16px; margin-top: 18px; }
+    th, td { padding: 9px 10px; }
+    th { width: 86px; }
+    .summary-card { padding: 10px 12px; }
+    .summary-card strong { font-size: 22px; }
+    .conclusion { padding: 12px; }
+    pre { padding: 9px; }
+    .conclusion { font-size: 16px; }
+  }
+  .report {max-width: 1120px}
+  header p {font-size:14px}
+  .overview {display:grid; gap:8px; margin:18px 0}
+  a {color:#174b95;text-decoration:underline;text-underline-offset:3px}
+  .overview a {display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;background:#f5f8fc;padding:10px 14px;border-radius:8px}
+  .overview span {color:var(--muted);font-size:14px}
+  .summary-card strong {font-variant-numeric:tabular-nums}
+  details {border:1px solid var(--line);padding:14px 16px;margin:12px 0;border-radius:10px}
+  summary {cursor:pointer;font-weight:600}
+  .badge.pass {background:var(--green-bg);color:var(--green)}
+  .badge {display:inline-block;margin-right:6px}
+  pre {margin:12px 0;overflow-wrap:anywhere;background:#f3f6fa}
+  table {table-layout:fixed;font-size:14px}
+  th,td {width:auto;vertical-align:top}
+  .facts {margin:10px 0 0;white-space:pre-wrap}
+  .quiet {color:var(--muted);font-size:14px}
+  h2,h3 {scroll-margin-top:16px}
+  .location {line-height:1.6}
+  @media(max-width:620px) {
+    thead {display:none}
+    table,tbody,tr,td {display:block}
+    td {border-bottom:none}
+    td:last-child {border-bottom:1px solid var(--line)}
+    td:before {content:attr(data-label) "：";color:var(--muted);font-weight:600}
+    details {padding:10px}
+  }
+  @media print {body{padding:0}.report{box-shadow:none}header{background:white;color:var(--ink)}header p{color:var(--muted)}tr,pre{break-inside:avoid}}
+</style>
+</head>
+<body>
+<div class="report">
+<header>
+  <h1>SQL 评审报告</h1>
+  <p>需求 {{REQUIREMENT_ID}} · 静态审查 · {{REVIEW_TIME}}</p>
+</header>
+<main>
+  <section>
+    <h2>文件概览</h2>
+    <p>{{OVERVIEW}}</p>
+    <div class="summary-grid">{{ISSUE_SUMMARY}}</div>
+    <nav class="overview" aria-label="文件目录">{{FILES}}</nav>
+  </section>
+  <section>
+    <h2>逐条审查</h2>
+    {{STATEMENTS}}
+  </section>
+  {{PENDING}}
+  <section>
+    <h2>评审结论</h2>
+    <div class="conclusion {{CONCLUSION_CLASS}}">{{REVIEW_CONCLUSION}}</div>
+    <p>{{COUNTS}}</p>
+  </section>
+</main>
+<footer>DevFlow · SQL 静态评审 · 未执行 SQL</footer>
+</div>
+</body>
+</html>

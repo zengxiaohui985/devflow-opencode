@@ -1,0 +1,43 @@
+# DevFlow · OpenCode 研发工作流
+
+从业务仓库启动 OpenCode，选择 `devflow-orchestrator`。总指挥协调需求提取、设计、开发、评审和交付。核查设计和授权 Git 提交是两个独立的人工节点。
+
+![系统架构](docs/图示/01-系统架构.svg)
+
+## Windows 首次安装
+
+准备好 Git、Python 3.10+ 和已配置模型的 OpenCode。用有本仓库访问权限的 GitHub 账号登录。以下命令在安装源的上级目录运行，例如 D:\Tools；不要选业务仓库或需求工作区。
+
+```powershell
+git clone https://github.com/zengxiaohui985/devflow-opencode.git
+cd devflow-opencode
+.\Install-Windows.cmd
+```
+
+首次按提示输入工作区，例如 `D:\devflow`。六个角色、七个 Skill、辅助脚本和安装器在本仓库一起维护，不需要下载另一个仓库。安装器写入用户级 DEVFLOW_WORKSPACE，保留既有模型、插件和其他配置。
+
+完全退出并重新打开终端和 IDE，在业务仓库运行：
+
+```powershell
+opencode --agent devflow-orchestrator
+```
+
+首次建议先说：“请告诉我当前代码仓库和需求工作区的路径，先不要修改文件。” 两个位置应不同。使用禅道还需配置访问环境；自然语言和 Markdown 可直接试用。
+
+## 更新
+
+保留上述克隆目录。关闭进行中的 OpenCode 会话，在克隆目录双击 **Update-Windows.cmd**，或执行：
+
+```powershell
+.\Update-Windows.cmd
+```
+
+只从本仓库 main 快进，再同步到 OpenCode。仅 git pull 不会更新运行副本。安装源有改动、运行文件被手工修改或外部同名技能不匹配时停止，不强行覆盖。用户工作区和业务仓库不参与更新。完成后重启 OpenCode。
+
+## 资料
+
+- [Windows 与 macOS 使用手册](docs/02-使用手册.md) · [架构与流程图](docs/01-总体架构.md)
+- [维护与验收](docs/03-维护与验收.md) · [变更记录](CHANGELOG.md)
+- [六个 Agent](opencode/agents/) · [七个 Skill](devflow-skills/README.md)
+
+试运行版。Mac 隔离工具验证不代表 Windows 实机或模型端到端测试通过。请保持仓库私有；不要提交凭据、真实需求、评审产物或业务仓库。

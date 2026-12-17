@@ -1,0 +1,116 @@
+"""DevFlow 本地工作区；业务仓库的启动路径不参与任务定位。"""
+import argparse
+from datetime import datetime
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+
+def check(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def plain(path):
+    # Python 3.10/3.11 尚未提供 Path.is_junction。
+    try:
+        attrs = getattr(path.lstat(), "st_file_attributes", 0)
+    except FileNotFoundError:
+        return path
+    check(not path.is_symlink() and not attrs & stat.FILE_ATTRIBUTE_REPARSE_POINT,
+          f"不允许链接或目录联接：{path}")
+    return path
+
+
+def validate_root(path, *, creating=False):
+    root = Path(path)
+    check(root.is_absolute(), "DEVFLOW_WORKSPACE 必须是绝对路径")
+    root = root.resolve(strict=not creating)
+    check(root != root.parent and root != Path.home().resolve(), "请指定独立工作区，不使用盘符根目录或用户主目录")
+    check(not any((p / ".git").exists() for p in (root, *root.parents)),
+          "工作区不能位于 Git 仓库内")
+    check(root.is_dir() or (creating and not root.exists()), "工作区不是目录")
+    return root
+
+
+def configured_root():
+    path = os.environ.get("DEVFLOW_WORKSPACE")
+    check(path and path.strip(), "未设置 DEVFLOW_WORKSPACE，请先指定需求工作区并重启 OpenCode")
+    return validate_root(path)
+
+
+def workspace(path):
+    root = plain(Path(path))
+    check(root.is_absolute() and root.is_dir(), "必须指定已有工作区绝对路径")
+    root = root.resolve(strict=True)
+    check(root.parent == configured_root(), "任务不在当前 DEVFLOW_WORKSPACE 的直接子目录中")
+    check(plain(root / "task.yaml").is_file(), "缺少任务状态")
+    return root
+
+
+def finalize(path, task_id, title):
+    root = workspace(path)
+    check(re.fullmatch(r"[0-9]+|local-[0-9]{8}-[0-9]{6}", task_id), "任务标识无效")
+    check(root.name == f".pending-{task_id}", "只能给对应的临时工作区定名")
+    check({p.name for p in root.iterdir()} <= {"task.yaml", "logs", "01-requirement", ".DS_Store"},
+          "含其他阶段或未知内容，停止定名")
+    for item in root.rglob("*"):
+        plain(item)
+    doc = root / "01-requirement" / "需求说明文档.md"
+    check(doc.is_file() and doc.stat().st_size, "缺少需求说明文档")
+    label = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", title).strip().rstrip(" .")
+    check(label and label.strip("- ."), "没有可用标题")
+    target = root.with_name(f"{task_id}-{label}")
+    check(not plain(target).exists(), "目标已存在，禁止覆盖")
+    root.rename(target)
+    return {"workspace": str(target), "previous": str(root)}
+
+
+def snapshot(path, names):
+    directory = plain(workspace(path) / "02-design")
+    result = {}
+    for name in ["设计文档.md", *sorted(names)]:
+        check(Path(name).name == name and (name == "设计文档.md" or name.endswith(".sql")),
+              "只接收设计文档和当前 SQL 文件名")
+        file = plain(directory / name)
+        check(file.is_file() and file.stat().st_size and name not in result, "文件无效或重复")
+        result[name] = sha256(file.read_bytes()).hexdigest()
+    return {"files": result}
+
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("root")
+    commands.add_parser("now")
+    move = commands.add_parser("finalize")
+    move.add_argument("workspace")
+    move.add_argument("task_id")
+    move.add_argument("title")
+    version = commands.add_parser("snapshot")
+    version.add_argument("workspace")
+    version.add_argument("sql", nargs="*")
+    args = parser.parse_args()
+    try:
+        if args.action == "root":
+            result = {"workspace_root": str(configured_root())}
+        elif args.action == "finalize":
+            result = finalize(args.workspace, args.task_id, args.title)
+        elif args.action == "snapshot":
+            result = snapshot(args.workspace, args.sql)
+        else:
+            result = {}
+        result["time"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        print(json.dumps(result, ensure_ascii=False))
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+
+if __name__ == "__main__":
+    main()

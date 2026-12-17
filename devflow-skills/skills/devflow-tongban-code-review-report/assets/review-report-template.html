@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>代码评审报告 - {{REPOSITORY_NAME}}</title>
+<style>
+  :root {
+    --ink: #172033;
+    --muted: #667085;
+    --line: #e4e7ec;
+    --canvas: #f5f7fa;
+    --card: #ffffff;
+    --navy: #22324d;
+    --red: #c4320a;
+    --red-bg: #fff1ed;
+    --orange: #b54708;
+    --orange-bg: #fffaeb;
+    --blue: #175cd3;
+    --blue-bg: #eff8ff;
+    --purple: #6941c6;
+    --purple-bg: #f4f3ff;
+    --green: #067647;
+    --green-bg: #ecfdf3;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: clamp(10px, 2vw, 32px);
+    background: var(--canvas);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+    line-height: 1.65;
+  }
+  .report {
+    max-width: 1600px;
+    margin: 0 auto;
+    overflow-wrap: anywhere;
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    overflow: hidden;
+    box-shadow: 0 8px 28px rgba(16, 24, 40, .08);
+  }
+  header {
+    padding: 30px 36px;
+    color: #fff;
+    background: var(--navy);
+  }
+  header h1 { margin: 0; font-size: 28px; }
+  header p { margin: 6px 0 0; color: #d0d5dd; }
+  main { padding: 32px 36px 40px; }
+  section { margin-bottom: 36px; }
+  section:last-child { margin-bottom: 0; }
+  h2 {
+    margin: 0 0 16px;
+    padding-bottom: 10px;
+    font-size: 20px;
+    border-bottom: 2px solid var(--line);
+  }
+  h3 { margin: 24px 0 12px; font-size: 17px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { padding: 12px 14px; border: 1px solid var(--line); text-align: left; }
+  th { width: 150px; background: #f9fafb; color: var(--muted); }
+  .summary-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+  }
+  .summary-card {
+    flex: 1 1 120px;
+    min-width: 0;
+    padding: 14px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    background: #f9fafb;
+  }
+  .summary-card .summary-label { display: block; color: var(--muted); font-size: 13px; }
+  .summary-card strong { display: block; margin-top: 4px; font-size: 26px; }
+  .summary-card.blocker { background: var(--red-bg); color: var(--red); }
+  .summary-card.major, .summary-card.advice { background: var(--orange-bg); color: var(--orange); }
+  .summary-card.minor { background: var(--blue-bg); color: var(--blue); }
+  .summary-card.manual { background: var(--purple-bg); color: var(--purple); }
+  .issue-card {
+    margin: 12px 0;
+    padding: 18px;
+    border: 1px solid var(--line);
+    border-left-width: 5px;
+    border-radius: 10px;
+  }
+  .issue-card.blocker { border-left-color: var(--red); }
+  .issue-card.major { border-left-color: var(--orange); }
+  .issue-card.minor { border-left-color: var(--blue); }
+  .issue-card.manual { border-left-color: var(--purple); }
+  .issue-header { display: flex; flex-wrap: wrap; gap: 8px 10px; align-items: center; }
+  .issue-header strong { flex: 1 1 16rem; min-width: 0; }
+  .badge { flex: none; max-width: 100%; padding: 3px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; }
+  .badge.blocker { background: var(--red-bg); color: var(--red); }
+  .badge.major { background: var(--orange-bg); color: var(--orange); }
+  .badge.minor { background: var(--blue-bg); color: var(--blue); }
+  .badge.manual { background: var(--purple-bg); color: var(--purple); }
+  .location {
+    margin-top: 10px;
+    color: var(--muted);
+    font: 13px ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  dl { margin: 14px 0 0; }
+  dt { margin-top: 11px; font-weight: 700; }
+  dd { margin: 3px 0 0; white-space: pre-wrap; }
+  pre {
+    margin: 5px 0 0;
+    padding: 12px;
+    white-space: pre-wrap;
+    background: #f9fafb;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    font: 13px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+  .empty { color: var(--muted); }
+  .conclusion {
+    padding: 18px;
+    border-radius: 10px;
+    font-size: 18px;
+    font-weight: 700;
+  }
+  .conclusion.fail { background: var(--red-bg); color: var(--red); }
+  .conclusion.pause { background: var(--purple-bg); color: var(--purple); }
+  .conclusion.advice { background: var(--orange-bg); color: var(--orange); }
+  .conclusion.pass { background: var(--green-bg); color: var(--green); }
+  footer {
+    padding: 18px 36px;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    background: #f9fafb;
+    font-size: 13px;
+    text-align: center;
+  }
+  @media (max-width: 760px) {
+    header, main { padding: 22px 18px; }
+    .summary-grid { gap: 8px; }
+    th { width: 110px; }
+  }
+  @media (max-width: 540px) {
+    body { font-size: 15px; }
+    header, main, footer { padding: 18px 14px; }
+    header h1 { font-size: 23px; }
+    header p { font-size: 14px; }
+    section { margin-bottom: 24px; }
+    h2 { font-size: 18px; margin-bottom: 12px; }
+    h3 { font-size: 16px; margin-top: 18px; }
+    th, td { padding: 9px 10px; }
+    th { width: 86px; }
+    .summary-card { padding: 10px 12px; }
+    .summary-card strong { font-size: 22px; }
+    .issue-card, .conclusion { padding: 12px; }
+    .issue-header { flex-direction: column; align-items: flex-start; }
+    .issue-header strong { flex: none; width: 100%; font-size: 16px; }
+    pre { padding: 9px; }
+    .conclusion { font-size: 16px; }
+  }
+</style>
+</head>
+<body>
+<div class="report">
+  <header>
+    <h1>代码评审报告</h1>
+    <p>{{REPOSITORY_NAME}}</p>
+  </header>
+  <main>
+    <section>
+      <h2>基本信息</h2>
+      <table>
+        <tr><th>需求编号</th><td>{{REQUIREMENT_ID}}</td></tr>
+        <tr><th>仓库名称</th><td>{{REPOSITORY_NAME}}</td></tr>
+        <tr><th>开发分支</th><td>{{DEVELOPMENT_BRANCH}}</td></tr>
+        <tr><th>评审时间</th><td>{{REVIEW_TIME}}</td></tr>
+      </table>
+    </section>
+    <section>
+      <h2>问题汇总</h2>
+      <div class="summary-grid">{{ISSUE_SUMMARY}}</div>
+    </section>
+    <section>
+      <h2>问题明细</h2>
+      {{ISSUE_DETAILS}}
+    </section>
+    <section>
+      <h2>评审结论</h2>
+      <div class="conclusion {{CONCLUSION_CLASS}}">{{REVIEW_CONCLUSION}}</div>
+    </section>
+  </main>
+  <footer>生成时间：{{REVIEW_TIME}}</footer>
+</div>
+</body>
+</html>
