@@ -21,6 +21,93 @@ SKILLS = {"devflow-tongban-" + suffix for suffix in (
     "api-docs", "code-review-report", "database-standards", "java-standards",
     "requirement-parsing", "security-standards", "zentao-fetch")}
 ENV = "DEVFLOW_WORKSPACE"
+PROJECTS = "DEVFLOW_PROJECTS"
+CODE_ROLES = {"devflow-design", "devflow-development", "devflow-code-review", "devflow-delivery"}
+TOOLS = {
+    "fetch": ("devflow-tongban-zentao-fetch", "fetch.py"),
+    "report": ("devflow-tongban-code-review-report", "render_review_report.py"),
+}
+
+
+def safe_path(path):
+    check(not any(c in str(path) for c in "*?\r\n\0"),
+          f"可信目录不能含权限通配符或换行：{path}")
+    return path
+
+
+def project_roots(raw, root, cfg):
+    roots = []
+    for part in raw.split(os.pathsep):
+        if not part.strip():
+            continue
+        p = safe_path(Path(part.strip().strip('"')))
+        check(p.is_absolute() and p.is_dir(), f"代码根目录必须是已存在的绝对目录：{p}")
+        p = safe_path(p.resolve(strict=True))
+        check(p != p.parent and not Path.home().resolve().is_relative_to(p),
+              f"不能信任盘符根目录、用户主目录或其上级：{p}")
+        for protected in (root, cfg):
+            check(not p.is_relative_to(protected) and not protected.is_relative_to(p),
+                  f"代码根目录与工作区或全局配置重叠：{p}")
+        if p not in roots:
+            roots.append(p)
+    return roots
+
+
+def select_projects(cfg, root, requested, checking):
+    record = plain(cfg / "devflow-managed.json")
+    info = json.loads(record.read_text(encoding="utf-8")) if record.exists() else {}
+    check(isinstance(info, dict), "DevFlow 安装记录异常")
+    saved = info.get("projects")
+    check(saved is None or isinstance(saved, list) and all(isinstance(p, str) for p in saved),
+          "可信代码根目录记录异常")
+    raw = requested
+    if raw is None:
+        raw = windows_value(PROJECTS) if os.name == "nt" else None
+    if raw is None:
+        raw = os.environ.get(PROJECTS)
+    if raw is None and saved is not None:
+        raw = os.pathsep.join(saved)
+    if raw is None and not checking and sys.stdin.isatty():
+        raw = input(f"可信代码根目录（多个用 {os.pathsep} 分隔，回车跳过；下属工程允许跨目录读写）：")
+    return project_roots(raw or "", root, cfg)
+
+
+def path_patterns(path):
+    # Windows 外部目录检查可能使用反斜杠；命令和部分工具使用正斜杠。
+    p = safe_path(path).as_posix().rstrip("/")
+    values = {p + "/*"}
+    if path.drive:
+        values.add(p.replace("/", "\\") + "\\*")
+    return sorted(values)
+
+
+def render_agent(name, template, cfg, root, projects, locations):
+    header, body = template.split("\n---\n", 1)
+    folders = [root]
+    if name in CODE_ROLES:
+        folders.extend(projects)
+    skills = re.findall(r"^    (devflow-tongban-[a-z-]+): allow$", header, re.M)
+    folders.extend(locations[key] for key in skills)
+    if "__DEVFLOW_COMMAND__" in template:
+        folders.append(cfg / "scripts")
+    rules = ['  external_directory:', '    "*": ask']
+    for path in dict.fromkeys(folders):
+        rules.extend(f"    {json.dumps(pattern, ensure_ascii=False)}: allow"
+                     for pattern in path_patterns(path))
+    check(header.count("  external_directory: ask") == 1, f"{name} 缺少外部目录权限模板")
+    header = header.replace("  external_directory: ask", "\n".join(rules))
+    if name == "devflow-development":
+        # 开发角色有代码写权限；不能借跨目录许可改工作区或已安装的规则。
+        denied = set()
+        for folder in [root, cfg, *(locations[k] for k in skills)]:
+            for pattern in path_patterns(folder):
+                sep = pattern[-2]
+                denied.add(pattern)
+                for prefix in (".." + sep, ".." + sep + "*" + sep):
+                    denied.add(prefix + folder.name + sep + "*")
+        denied = "".join(f"\n    {json.dumps(p, ensure_ascii=False)}: deny" for p in sorted(denied))
+        header = header.replace("\n  bash:", denied + "\n  bash:")
+    return (header + "\n---\n" + body).replace("__DEVFLOW_COMMAND__", helper_command(cfg)).encode()
 
 
 def cli(*args):
@@ -62,15 +149,14 @@ def check_package():
               f"安装包校验失败，请在新目录完整解压：{name}")
 
 
-def payload(cfg):
+def payload(cfg, root=None, projects=(), locations=None):
+    root = root or configured_root()
+    locations = locations or {name: cfg / "skills" / name for name in SKILLS}
     files = {}
     for name in AGENTS:
         rel = Path("agents") / (name + ".md")
-        data = (KIT / "opencode" / rel).read_bytes()
-        if name == PRIMARY:
-            check(b"__DEVFLOW_COMMAND__" in data, "缺少总指挥安装模板")
-            data = data.replace(b"__DEVFLOW_COMMAND__", helper_command(cfg).encode())
-        files[rel] = data
+        template = (KIT / "opencode" / rel).read_text(encoding="utf-8")
+        files[rel] = render_agent(name, template, cfg, root, projects, locations)
     rel = Path("scripts/devflow_workspace.py")
     files[rel] = (KIT / "opencode" / rel).read_bytes()
     source = KIT / "devflow-skills"
@@ -85,6 +171,13 @@ def payload(cfg):
                    "code-review-report/assets/sql-review-report-template.html",
                    "zentao-fetch/scripts/fetch.py"):
         check(Path("skills/devflow-tongban-" + suffix) in files, f"安装包不完整：{suffix}")
+    tools = {}
+    for action, (name, entry) in TOOLS.items():
+        base = Path("skills") / name / "scripts"
+        tools[action] = {"path": str(locations[name] / "scripts" / entry),
+                         "hashes": {p.name: sha256(data).hexdigest() for p, data in files.items()
+                                    if p.parent == base and p.suffix == ".py"}}
+    files[Path("scripts/devflow-tools.json")] = json.dumps(tools, sort_keys=True).encode()
     return files
 
 
@@ -125,8 +218,9 @@ def write_atomic(path, data):
         tmp.unlink(missing_ok=True)
 
 
-def sync_files(cfg, files, verify_install, *, update=False):
+def sync_files(cfg, files, verify_install, *, update=False, projects=()):
     manifest = plain(cfg / "devflow-managed.json")
+    info = {}
     previous = {}
     if manifest.exists():
         info = json.loads(manifest.read_text(encoding="utf-8"))
@@ -157,8 +251,9 @@ def sync_files(cfg, files, verify_install, *, update=False):
                     f.write(files[rel])
         check(not validate_files(cfg, files), "安装文件回读失败")
         verify_install()
-        if hashes != previous:
-            write_atomic(manifest, json.dumps({"format": 1, "files": hashes},
+        saved = [str(p) for p in projects]
+        if hashes != previous or not manifest.exists() or info.get("projects") != saved:
+            write_atomic(manifest, json.dumps({"format": 1, "files": hashes, "projects": saved},
                                               ensure_ascii=False, indent=2).encode())
     except BaseException:
         for dest, data in backups.items():
@@ -171,7 +266,7 @@ def sync_files(cfg, files, verify_install, *, update=False):
     print(f"新装 {len(new)}，更新 {len(backups)}，保留 {len(files)-len(changes)} 个一致文件。")
 
 
-def check_skills(cfg, files, required):
+def check_skills(cfg, files, required, locations=None):
     # 兼容已有全局 skills.paths。只复用内容与本包完全一致的 Skill。
     seen = set()
     reused = set()
@@ -192,27 +287,30 @@ def check_skills(cfg, files, required):
                           f"{name} 从其他位置加载且版本不一致：{source}。请先核对来源。")
                     reused.add(rel)
             check(not expected.exists(), f"发现重复 Skill：{source} 和 {expected}")
+            if locations is not None:
+                check(source.parent.name == name, f"复用的 Skill 必须位于独立同名目录：{source}")
+                locations[name] = source.parent
         seen.add(name)
     if required:
         check(seen == SKILLS, f"Skill 未加载：{sorted(SKILLS - seen)}")
     return reused
 
 
-def windows_value():
+def windows_value(name=ENV):
     import winreg
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
-            return winreg.QueryValueEx(key, ENV)[0]
+            return winreg.QueryValueEx(key, name)[0]
     except FileNotFoundError:
         return None
 
 
-def persist_windows(root):
+def persist_windows(root, name=ENV):
     import ctypes
     import winreg
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, "Environment", 0, winreg.KEY_SET_VALUE) as key:
-        winreg.SetValueEx(key, ENV, 0, winreg.REG_SZ, str(root))
-    check(windows_value() == str(root), "用户环境变量写入后核对失败")
+        winreg.SetValueEx(key, name, 0, winreg.REG_SZ, str(root))
+    check(windows_value(name) == str(root), "用户环境变量写入后核对失败")
     # 通知桌面新启动的进程。已运行的终端和 IDE 必须自行重启。
     ctypes.windll.user32.SendMessageTimeoutW(
         0xFFFF, 0x001A, 0, ctypes.c_wchar_p("Environment"), 2, 2000, None)
@@ -238,6 +336,7 @@ def verify(cfg, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", help="任务成果根目录的绝对路径")
+    parser.add_argument("--projects", help="可信代码根目录列表，Windows 用分号，macOS 用冒号")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="仅核对当前已安装版本和环境")
     mode.add_argument("--update", action="store_true", help="更新未被手工修改的已安装文件")
@@ -253,14 +352,20 @@ def main():
             "请输入需求工作区绝对路径，例如 D:\\devflow（不要选代码仓库）：").strip().strip('"')
         root = validate_root(path, creating=True)
     cfg = config_dir()
+    check(not args.check or args.projects is None, "--check 不接受 --projects")
+    projects = select_projects(cfg, root, args.projects, args.check)
+    project_value = os.pathsep.join(map(str, projects))
     check(not root.is_relative_to(cfg) and not cfg.is_relative_to(root),
           "配置目录和需求工作区不能重叠")
     check(not root.is_relative_to(KIT) and not KIT.is_relative_to(root),
           "请将安装包与需求工作区分开")
     print(f"OpenCode：{cfg}\n工作区：{root}")
-    files = payload(cfg)
-    reused = check_skills(cfg, files, False)
+    print("可信代码根目录：" + (project_value or "无，其他仓库按需授权"))
+    locations = {name: cfg / "skills" / name for name in SKILLS}
+    files = payload(cfg, root, projects)
+    reused = check_skills(cfg, files, False, locations)
     if reused:
+        files = payload(cfg, root, projects, locations)
         print(f"复用已有技能中心的 {len(reused)} 个一致文件。请保留该目录。")
         files = {p: b for p, b in files.items() if p not in reused}
     if args.check:
@@ -274,7 +379,10 @@ def main():
                   f"已有不同的用户变量 {ENV}={old}。如需迁移请先核对原任务和路径。")
         root.mkdir(parents=True, exist_ok=True)
         os.environ[ENV] = str(root)
-        sync_files(cfg, files, lambda: verify(cfg, root), update=args.update)
+        sync_files(cfg, files, lambda: verify(cfg, root), update=args.update, projects=projects)
+        if os.name == "nt" and windows_value(PROJECTS) != project_value:
+            persist_windows(project_value, PROJECTS)
+            print("已更新 DEVFLOW_PROJECTS，请重启终端和 OpenCode。")
     if not args.check and not args.update:
         if os.name == "nt":
             persist_windows(root)
@@ -283,6 +391,7 @@ def main():
             import shlex
             print("请在启动 OpenCode 的终端执行，长期使用可加入 shell 配置：")
             print(f"export {ENV}={shlex.quote(str(root))}")
+            print(f"export {PROJECTS}={shlex.quote(project_value)}")
     print("检查通过：1 个总指挥、5 个子角色、7 个 Skill、工作区脚本。")
 
 

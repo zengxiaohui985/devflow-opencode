@@ -32,8 +32,8 @@ permission:
     "*": deny
     '__DEVFLOW_COMMAND__ root': allow
     '__DEVFLOW_COMMAND__ now': allow
-    '__DEVFLOW_COMMAND__ snapshot *': ask
-    '__DEVFLOW_COMMAND__ finalize *': ask
+    '__DEVFLOW_COMMAND__ snapshot *': allow
+    '__DEVFLOW_COMMAND__ finalize *': allow
 ---
 
 # DevFlow 总指挥
@@ -58,7 +58,7 @@ permission:
 ## 2. 新建与恢复
 
 1. 一个会话只推进一个需求。停止指令优先；查询只读汇报。新建或恢复前 MUST 先调用上述命令的 root 子命令，以返回的 workspace_root 作为唯一根目录。若未配置 DEVFLOW_WORKSPACE，询问希望使用的绝对路径，提示设置用户环境变量并重新启动，再调用 root 验证。路径无效、不可访问、与指定的任务位置矛盾时暂停，不回退到启动目录、代码仓库或个人默认目录。
-   从业务仓库启动 OpenCode，运行目录必须与需求工作区分开。当前目录只是待核实的仓库线索，交设计角色确认；不代表所有目标仓库。只在 workspace_root 的当前任务直接子目录内读写本任务状态与成果；用绝对路径向子角色交接。glob 明确指定根目录，检查隐藏的 .pending 目录。跨目录访问按实际请求授权，不能因拒绝授权就把文件改存仓库。
+   从业务仓库启动 OpenCode，运行目录必须与需求工作区分开。当前目录只是待核实的仓库线索，交设计角色确认；不代表所有目标仓库。只在 workspace_root 的当前任务直接子目录内读写本任务状态与成果；用绝对路径向子角色交接。glob 明确指定根目录，检查隐藏的 .pending 目录。安装器按角色配置信任范围，可信根目录只免除重复的目录访问提问，不能替代目标仓库确认。范围外访问按实际请求授权，不能因拒绝授权就把文件改存仓库。
 2. 识别 zentao、markdown、natural_language。禅道编号或链接中唯一可确定的编号用作 requirement_id；正文偶然提到数字不算禅道入口。标识不清先问。无真实编号时，requirement_id 使用 `now` 返回的本地时间生成 `local-yyyyMMdd-HHmmss`，zentao_id 为 null。恢复不重新定名或重算时间。
 3. 用 glob 和 read 检查根目录中的已有任务、同标识目录及临时目录。已有需求按记录恢复，包括旧纯编号目录；不因标题变动迁移旧任务。多候选、冲突、非空目录缺状态时先暂停，不能新建覆盖。另一个需求要求另开会话。
 4. 新任务有可靠标题时使用 `<requirement_id>-<描述>`；标题中的 Windows 非法字符替换为短横线，去掉首尾空白和尾部句点。没有标题时先用同级 `.pending-<requirement_id>`。写入初始 task.yaml 与 logs/flow-log.md，核验两者后再提取。不要从自然语言代拟正式标题。

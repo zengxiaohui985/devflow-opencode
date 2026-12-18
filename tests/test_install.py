@@ -1,7 +1,8 @@
 """隔离回归：不写真实 OpenCode 配置或 Windows 用户变量。"""
 import importlib.util
 import os
-from pathlib import Path
+from argparse import Namespace
+from pathlib import Path, PureWindowsPath
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -32,6 +33,88 @@ class InstallTests(unittest.TestCase):
         agent = files[Path("agents/devflow-orchestrator.md")].decode()
         self.assertNotIn("__DEVFLOW_COMMAND__", agent)
         self.assertIn(installer.helper_command(self.cfg) + " root", agent)
+
+    def test_windows_patterns(self):
+        folder = PureWindowsPath(r"D:\业务 代码\项目")
+        self.assertCountEqual(installer.path_patterns(folder), ["D:/业务 代码/项目/*", "D:\\业务 代码\\项目\\*"])
+        with self.assertRaises(ValueError):
+            installer.path_patterns(PureWindowsPath(r"D:\projects*"))
+
+    def test_projects(self):
+        a, b = self.base / "业务 仓库", self.base / "前端"
+        a.mkdir()
+        b.mkdir()
+        raw = os.pathsep.join(map(str, [a, b, a]))
+        self.assertEqual(installer.project_roots(raw, self.work, self.cfg), [a, b])
+        self.assertEqual(installer.project_roots("", self.work, self.cfg), [])
+        for invalid in [self.base, self.work, self.base / "不存在", Path.home(), Path(a.anchor)]:
+            with self.assertRaises(ValueError):
+                installer.project_roots(str(invalid), self.work, self.cfg)
+
+    def test_ask_once_and_reuse(self):
+        repo = self.base / "工程"
+        repo.mkdir()
+        os.environ.pop(installer.PROJECTS, None)
+        with patch.object(installer, "windows_value", return_value=None), \
+                patch.object(installer.sys.stdin, "isatty", return_value=True), \
+                patch("builtins.input", return_value=str(repo)) as prompt:
+            select = lambda: installer.select_projects(self.cfg, self.work, None, False)
+            self.assertEqual(installer.select_projects(self.cfg, self.work, None, True), [])
+            self.assertEqual(select(), [repo])
+            installer.sync_files(self.cfg, {Path("agents/test.md"): b"test"},
+                                 lambda: None, projects=[repo])
+            self.assertEqual(select(), [repo])
+            self.assertEqual(installer.select_projects(self.cfg, self.work, "", False), [])
+            prompt.assert_called_once()
+
+    def test_role_permissions(self):
+        repo = self.base / "工程"
+        locations = {name: self.base / "共享目录" / name for name in installer.SKILLS}
+        files = installer.payload(self.cfg, self.work, [repo], locations)
+        for name in installer.AGENTS:
+            text = files[Path("agents") / (name + ".md")].decode()
+            self.assertNotIn("__DEVFLOW_COMMAND__", text)
+            header = text.split("\n---\n")[0]
+            rules = header[header.index("  external_directory:"):]
+            self.assertIn('  external_directory:\n    "*": ask', rules)
+            self.assertIn(self.work.as_posix() + '/*": allow', rules)
+            self.assertEqual(repo.as_posix() + '/*": allow' in rules, name in installer.CODE_ROLES)
+            for key, path in locations.items():
+                self.assertEqual(path.as_posix() + '/*": allow' in rules, key + ": allow" in header)
+            self.assertNotIn("*fetch.py", header)
+            self.assertNotIn("*render_review_report.py", header)
+            if name == installer.PRIMARY:
+                for action in ["snapshot", "finalize"]:
+                    self.assertIn(installer.helper_command(self.cfg) + " " + action + " *': allow", header)
+            if name == "devflow-delivery":
+                self.assertIn('"git commit -m *": ask', header)
+            if name == "devflow-development":
+                self.assertIn(self.work.as_posix() + '/*": deny', header)
+
+    def test_bound_tools(self):
+        task = self.work / ".pending-77914"
+        task.mkdir()
+        (task / "task.yaml").touch()
+        files = installer.payload(self.cfg)
+        installer.sync_files(self.cfg, files, lambda: None)
+        with patch.object(helper, "__file__", str(self.cfg / "scripts/devflow_workspace.py")), \
+                patch.object(helper.subprocess, "run") as run:
+            args = Namespace(action="fetch", workspace=str(task), story_id="123")
+            with self.assertRaisesRegex(ValueError, "编号"):
+                helper.run_tool(args)
+            run.assert_not_called()
+            args.story_id = "77914"
+            helper.run_tool(args)
+            self.assertEqual(run.call_args.args[0][-4:], ["--story-id", "77914", "--attachment-dir",
+                                                         str(task / "01-requirement")])
+            args.action = "report"
+            helper.run_tool(args)
+            self.assertEqual(run.call_args.args[0][-4:], ["--input", "-", "--output-dir",
+                                                         str(task / "03-review")])
+            helper.tool_path("report").write_bytes(b"tampered")
+            with self.assertRaisesRegex(ValueError, "脚本已变化"):
+                helper.run_tool(args)
+            self.assertEqual(run.call_count, 2)
 
     def test_idempotent_and_conflict(self):
         files = installer.payload(self.cfg)

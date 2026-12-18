@@ -1,5 +1,6 @@
 """DevFlow 本地工作区；业务仓库的启动路径不参与任务定位。"""
 import argparse
+import subprocess
 from datetime import datetime
 from hashlib import sha256
 import json
@@ -82,6 +83,34 @@ def snapshot(path, names):
     return {"files": result}
 
 
+def tool_path(action):
+    registry = plain(Path(__file__).with_name("devflow-tools.json"))
+    spec = json.loads(registry.read_text(encoding="utf-8"))[action]
+    file = plain(Path(spec["path"]))
+    check(file.is_absolute() and file.resolve(strict=True) == file and file.name in spec["hashes"],
+          "工具脚本路径不匹配，请检查安装")
+    for name, digest in spec["hashes"].items():
+        source = plain(file.with_name(name))
+        check(sha256(source.read_bytes()).hexdigest() == digest, "工具脚本已变化，请核对后更新")
+    return file
+
+
+def run_tool(args):
+    root = workspace(args.workspace)
+    cmd = [sys.executable, "-E", "-s", "-X", "utf8", "-B", str(tool_path(args.action))]
+    if args.action == "fetch":
+        check(re.fullmatch(r"[1-9][0-9]*", args.story_id) and
+              (root.name in {args.story_id, ".pending-" + args.story_id} or
+               root.name.startswith(args.story_id + "-")), "禅道编号与工作区不符")
+        output = plain(root / "01-requirement")
+        cmd.extend(["--story-id", args.story_id, "--attachment-dir", str(output)])
+    else:
+        output = plain(root / "03-review")
+        cmd.extend(["--input", "-", "--output-dir", str(output)])
+    # 仅允许固定输出目录；不经 shell，不接受外部传入的脚本、输出路径或其他选项。
+    return subprocess.run(cmd, cwd=root).returncode
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
@@ -96,8 +125,14 @@ def main():
     version = commands.add_parser("snapshot")
     version.add_argument("workspace")
     version.add_argument("sql", nargs="*")
+    fetch = commands.add_parser("fetch", allow_abbrev=False)
+    fetch.add_argument("workspace")
+    fetch.add_argument("--story-id", required=True)
+    commands.add_parser("report").add_argument("workspace")
     args = parser.parse_args()
     try:
+        if args.action in ("fetch", "report"):
+            sys.exit(run_tool(args))
         if args.action == "root":
             result = {"workspace_root": str(configured_root())}
         elif args.action == "finalize":
@@ -108,7 +143,7 @@ def main():
             result = {}
         result["time"] = datetime.now().astimezone().isoformat(timespec="seconds")
         print(json.dumps(result, ensure_ascii=False))
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, KeyError) as error:
         parser.error(str(error))
 
 

@@ -11,7 +11,7 @@ code{font: .92em/1.65 ui-monospace,Consolas,monospace;color:#0f625d;background:#
 @media(max-width:540px){body{font-size:15px}nav{font-size:13px;gap:11px}article,header{border-radius:0;margin:10px 0}h1{font-size:1.4em}}
 @page{size:A4;margin:15mm}
 @media print{nav{display:none}body{font-size:10pt;background:white}article,header{margin:0;padding:0;border:none}header{margin-bottom:24px}article+article{break-before:page}figure,pre{break-inside:avoid}img{max-height:225mm;max-width:100%}.table,pre{overflow:visible}table{min-width:0;font-size:9pt}td,th{padding:4px}pre{white-space:pre-wrap;background:#eef3f7}pre code{color:#123}a{color:inherit}}
-</style><body><nav><strong>DevFlow</strong><a href="#section0">总体架构</a><a href="#section1">使用手册</a><a href="#section2">维护与验收</a></nav><main><header><small>OPENCODE　/　2026-12-17　/　试运行版</small><b>DevFlow 使用与维护手册</b><p>一个总指挥、五个专业角色、七个 Skill。第一次使用请从「使用手册」开始。</p><p>已完成 Mac 隔离工具验证，Windows 与真实模型全流程待实测。</p></header><article id="section0"><h1>DevFlow 总体架构</h1>
+</style><body><nav><strong>DevFlow</strong><a href="#section0">总体架构</a><a href="#section1">使用手册</a><a href="#section2">维护与验收</a></nav><main><header><small>OPENCODE　/　2026-12-18　/　试运行版</small><b>DevFlow 使用与维护手册</b><p>一个总指挥、五个专业角色、七个 Skill。第一次使用请从「使用手册」开始。</p><p>已完成 Mac 隔离工具验证，Windows 与真实模型全流程待实测。</p></header><article id="section0"><h1>DevFlow 总体架构</h1>
 <p><strong>一项需求，一个会话，一份本地进度。</strong> 开发者向总指挥说明目标，五个专业角色依次处理需求、设计、实现、评审和交付。人核查要做的设计，决定何时提交代码。其他环节遇到不能自行判断的问题，才找人补充。</p>
 <h2>1. 系统由什么组成</h2>
 <p><a href="%E5%9B%BE%E7%A4%BA/01-%E7%B3%BB%E7%BB%9F%E6%9E%B6%E6%9E%84.svg">单独打开架构图 SVG</a> · 下方 Mermaid 是可编辑源。实线表示调度，虚线标出各角色的代表性输入或输出。七个 Skill 的调用关系见<a href="#section2">角色与技能对照表</a>。人工确认发生在对话中，不单设“审核 Agent”。</p>
@@ -128,7 +128,7 @@ code{font: .92em/1.65 ui-monospace,Consolas,monospace;color:#0f625d;background:#
 </tr>
 <tr>
 <td><a href="../opencode/scripts/devflow_workspace.py">工作区脚本</a></td>
-<td>root 定位工作区；now 取本地时间；finalize 仅为提取后的临时目录定名；snapshot 读取设计文档和指定 SQL 的 SHA-256 摘要</td>
+<td>root 定位工作区；now 取本地时间；finalize 仅为提取后的临时目录定名；snapshot 读取设计文档和指定 SQL 的 SHA-256 摘要；fetch 与 report 分别供提取和评审角色调用指定 Skill 脚本</td>
 </tr>
 </tbody></table></div>
 <p>设计核查绑定当前文件内容、仓库和 SQL 清单。开发者确认时再次比对；修改同名文件也会使旧确认失效。这是设计版本检查，不是 Git 提交前重新评审代码。总指挥负责调用和判断，脚本不负责自动调度。</p>
@@ -151,6 +151,7 @@ cd devflow-opencode
 <ol>
 <li>保留该克隆目录用于以后接收更新，避免放在业务仓库或需求工作区内。</li>
 <li>双击克隆目录内的 <strong>Install-Windows.cmd</strong>。没有设置过工作区时，按提示输入绝对路径，例如 <code>D:\devflow</code>。如果已有用户变量 DEVFLOW_WORKSPACE，则沿用它。不要用盘符根目录、用户主目录或任何 Git 仓库及其子目录。</li>
+<li>提示输入可信代码根目录时，填写例如 <code>D:\IdeaProjects</code>，多处用英文分号分隔，回车跳过。可只填单个仓库。</li>
 <li>等待看到“检查通过：1 个总指挥、5 个子角色、7 个 Skill、工作区脚本”。如提示同名文件冲突，先核对来源，<strong>不直接覆盖旧配置</strong>。见下方故障表。</li>
 <li>完全退出 OpenCode、终端和启动它的 IDE，重新打开。只打开同一进程的新标签页可能仍拿到旧环境。若环境变量仍为空，检查 Windows 用户环境变量，必要时注销后重新登录。</li>
 </ol>
@@ -162,10 +163,11 @@ cd devflow-opencode
 <p>打开<strong>新的 PowerShell</strong>，进入任一业务仓库。将下面路径替换为实际路径：</p>
 <pre><code class="language-powershell">Set-Location &#39;D:\projects\shspacelife&#39;
 $env:DEVFLOW_WORKSPACE
+$env:DEVFLOW_PROJECTS
 py -3 -I -B &#39;D:\Tools\devflow-opencode\install.py&#39; --check
 opencode
 </code></pre>
-<p>预期输出工作区 <code>D:\devflow</code>，检查通过。启动后选择总指挥。也可以直接运行 <code>opencode --agent devflow-orchestrator</code>。首次运行可能请求工作区等外部目录访问权限，核对路径后再决定；工具权限不是设计确认或提交授权。</p>
+<p>预期输出工作区 <code>D:\devflow</code>，检查通过。启动后选择总指挥。也可以直接运行 <code>opencode --agent devflow-orchestrator</code>。工具权限不是设计确认或提交授权。</p>
 <div class="table"><table>
 <thead>
 <tr>
@@ -191,10 +193,21 @@ opencode
 </tr>
 </tbody></table></div>
 <p>此前若已给 OpenCode 配置独立技能中心，安装器会复用可发现且内容一致的同名 Skill。不同版本会停止，避免混用。首次安装不用另外 clone 或手改 opencode.json。仓库不包含模型、Git、Python 和禅道账号。</p>
+<h3>可信目录与授权</h3>
+<p>从工程 A 启动时，设计、开发、评审和交付角色可以跨目录访问可信根目录下的工程 B、C。总指挥和提取角色不额外获得这些工程的跨目录权限。仍须按设计确认本次需求涉及的仓库；开发角色可写可信工程，因此不要填整个磁盘或含无关项目的上层目录。工作区与代码目录、全局配置目录分开。</p>
+<ul>
+<li>工作区（含 <code>.pending-*</code>）、角色所用的 Skill 及其参考文件、所需辅助脚本由安装器配置，无需填进代码根目录。</li>
+<li>总指挥的定位、取时、定名和快照，提取角色的禅道获取、评审角色的 HTML 渲染使用固定命令。其他外部目录仍按需询问。设计核查、编译、提交和推送等授权不变。</li>
+<li>Windows 按用户保存 <code>DEVFLOW_PROJECTS</code>。改范围时退出 OpenCode，在克隆目录用以下命令<strong>替换全部</strong>可信目录，重启终端、IDE 和 OpenCode。仅修改环境变量不会重写已安装的权限。传 <code>--projects=</code> 可取消额外代码目录许可。</li>
+</ul>
+<pre><code class="language-powershell">py -3 -I -B .\install.py --update --projects &#39;D:\IdeaProjects;E:\frontend&#39;
+</code></pre>
+<p>如仍弹窗，先看是外部目录还是命令。对照 <code>install.py --check</code> 输出、真实目录（包括链接目标）、当前角色和项目级同名配置；命令要与运行角色中的安装路径和参数前缀一致。不要全局允许任意 Shell 或 Python。</p>
 <h3>Windows 更新</h3>
-<p>关闭运行中的会话，在原克隆目录双击 <strong>Update-Windows.cmd</strong>。脚本从本私有仓库的 main 分支快进，使用最新安装器同步角色、技能和工作区脚本。无需重新输入工作区。成功后重启 OpenCode。</p>
-<p>此前用离线包安装过的用户，先从新克隆执行一次 Install-Windows.cmd，核对一致文件并建立安装记录。若出现内容冲突，先备份并核对，不要删除整个配置目录。更新脚本不会迁移需求或更改用户设置。</p>
+<p>关闭运行中的会话，在原克隆目录双击 <strong>Update-Windows.cmd</strong>。脚本从本私有仓库的 main 分支快进，使用最新安装器同步角色、技能和工作区脚本。沿用工作区。旧版首次升级会询问可信代码根目录，后续沿用。成功后重启终端和 OpenCode。恢复已有任务时提供原编号，让总指挥先核对临时目录、正式目录与日志，不重复提取。</p>
+<p>此前用离线包安装过的用户，先从新克隆执行一次 Install-Windows.cmd，核对一致文件并建立安装记录。若出现内容冲突，先备份并核对，不要删除整个配置目录。更新脚本不会迁移需求或更改模型配置。</p>
 <h2>2. macOS 安装与禅道准备</h2>
+<p>Mac 多个代码根目录以英文冒号分隔。安装时输入或传 <code>--projects</code>，后续默认沿用安装记录；如已导出 <code>DEVFLOW_PROJECTS</code>，修改范围时同步更新该变量。</p>
 <p>Mac 同样先克隆本私有仓库，在克隆目录运行安装器。后续从该目录运行 <code>python3 -I -B update.py</code> 更新。按自己实际路径修改下例，已有需求目录可以沿用。安装器不会修改 shell 启动文件。</p>
 <pre><code class="language-sh">python3 -I -B install.py --workspace &quot;$HOME/devflow&quot;
 export DEVFLOW_WORKSPACE=&quot;$HOME/devflow&quot;
@@ -416,10 +429,11 @@ python3 -I -B install.py --check
 </tbody></table></div>
 <h3>安装和维护位置</h3>
 <ul>
-<li><a href="../install.py">安装器</a> 与 <a href="../Install-Windows.cmd">Windows 入口</a> 在克隆根目录。源目录中的总指挥包含安装时才会替换的命令标记，不要直接复制原始 Markdown 到运行环境。</li>
-<li>通过 opencode debug paths 取得 config，安装到其 agents、scripts 和 skills 目录。总指挥的命令与权限同时绑定全局脚本绝对路径，路径不能依赖当前仓库。工作区根目录在调用时读取 DEVFLOW_WORKSPACE，未设置时不能创建任务。工具权限仍可能要求人工确认跨目录访问。</li>
-<li>Windows 仅写当前用户 DEVFLOW_WORKSPACE。已有值冲突时先核实，脚本不迁移任务、不改写旧文件内的绝对路径。已有安装出现同名差异时先在别处完整备份，逐项检查来源，再把确认可替换的旧项移出 OpenCode 搜索目录。不要把旧版备份放在 agents 或 skills 子目录内。若复用外部技能中心，该中心应保持可访问。</li>
-<li>安装器用 config 下的 <code>devflow-managed.json</code> 记录已安装文件摘要，不记录凭据。更新前核对原内容；同名冲突不覆盖。外部复用的技能不由安装器改写。</li>
+<li><a href="../install.py">安装器</a> 与 <a href="../Install-Windows.cmd">Windows 入口</a> 在克隆根目录。源目录的角色是模板，安装时生成权限并替换命令标记，不要直接复制原始 Markdown 到运行环境。</li>
+<li>通过 opencode debug paths 取得 config，安装到其 agents、scripts 和 skills 目录。总指挥的命令与权限同时绑定全局脚本绝对路径，路径不能依赖当前仓库。工作区根目录在调用时读取 DEVFLOW_WORKSPACE，未设置时不能创建任务。安装器按角色生成 external_directory 规则：默认 ask，再允许指定工作区、该角色使用的 Skill 和必要脚本目录，仅设计、开发、评审和交付增加可信代码根目录。目录许可不代替工具权限。</li>
+<li>Windows 写当前用户 DEVFLOW_WORKSPACE 和 DEVFLOW_PROJECTS。已有值冲突时先核实，脚本不迁移任务、不改写旧文件内的绝对路径。已有安装出现同名差异时先在别处完整备份，逐项检查来源，再把确认可替换的旧项移出 OpenCode 搜索目录。不要把旧版备份放在 agents 或 skills 子目录内。若复用外部技能中心，该中心应保持可访问。</li>
+<li>安装器用 config 下的 <code>devflow-managed.json</code> 记录可信代码目录和已安装文件摘要，不记录凭据。更新前核对原内容；同名冲突不覆盖。外部复用的技能不由安装器改写。</li>
+<li>提取和评审通过工作区脚本的 fetch、report 子命令调用已安装或已核对的 Skill。安装器生成 <code>scripts/devflow-tools.json</code>，绑定实际入口及 Python 文件摘要，运行时先核对再执行。任务必须是工作区直接子目录且有 task.yaml，输出只写 01-requirement 或 03-review。</li>
 </ul>
 <h3>常用模板与格式</h3>
 <ul>
@@ -438,12 +452,13 @@ python3 -I -B install.py --check
 <li><strong>恢复。</strong> 有问题先暂停新任务，切回上一版成套配置。保留每个需求原目录、状态、日志和真实 Git 现场。切换配置不能撤销业务代码或已推送提交。当前快照不代替旧版资料的完整备份。</li>
 </ol>
 <h2>4. 可以重复的离线检查</h2>
-<p>在克隆根目录执行 <code>py -3 -I -B tests/test_install.py</code>（Mac 用 python3），验证 8 项安装、更新和工作区规则，不改全局配置。再在克隆目录的 <code>devflow-skills</code> 内执行，Windows 用 <code>py -3</code> 替换 <code>python3</code>。不需要访问禅道、数据库或模型。</p>
+<p>在克隆根目录执行 <code>py -3 -I -B tests/test_install.py</code>（Mac 用 python3），验证 13 项安装、更新、角色权限和工作区规则，不改全局配置。再在克隆目录的 <code>devflow-skills</code> 内执行，Windows 用 <code>py -3</code> 替换 <code>python3</code>。不需要访问禅道、数据库或模型。</p>
 <pre><code class="language-sh">python3 -B scripts/test_zentao_fetch.py
 python3 -B scripts/test_review_report.py
 </code></pre>
 <p>2026-12-16 实测：禅道获取脚本 9 项、报告脚本 12 项通过。Mac OpenCode 1.18.31 的隔离调试已验证角色发现、部分允许与拒绝的工具调用、临时目录定名、版本变化检测、模拟远程推送失败恢复。调试调用不等于模型自主选择了正确的下一步，也不证明 Windows 下每个权限提示都已验证。</p>
 <p>2026-12-17：Mac 隔离配置下测试安装和复用技能中心、重复安装、同名冲突、仓库内误写状态被拒、两个模拟 Git 仓库指向同一外部工作区、目录改名和设计快照。Windows 双击、用户环境变量持久化、跨盘路径和模型自主调度仍需实测。</p>
+<p>2026-12-18：Mac 隔离升级后，用 OpenCode 工具调试验证跨工程读取、Skill 参考文件、临时目录定名、快照和 HTML 生成；在测试副本把未匹配目录设为拒绝，核对范围外访问不命中许可。Windows 斜杠两种写法仅做规则测试，需在真机从工程 A 启动，访问同根和跨盘可信工程，再确认范围外访问会提示。</p>
 <h2>5. 真实会话验收清单</h2>
 <p>以下是待验收场景，不是已通过记录。用独立演示仓库和本地模拟远程测试 Git，禁止把验收指令直接用于线上业务。</p>
 <div class="table"><table>
