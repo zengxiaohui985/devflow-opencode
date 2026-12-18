@@ -63,7 +63,7 @@ def family(db, root):
     return {row["id"]: row for row in rows}
 
 
-# 仅提取计量和关联字段；不取提示词、回答、工具正文、命令或文件内容。
+# 仅在本地按文件路径和错误关键词分类；不查询命令、工具输出、文件内容或对话正文。
 MESSAGES = """
     SELECT id, json_extract(data,'$.agent') agent, json_extract(data,'$.modelID') model,
            json_extract(data,'$.time.created') start, json_extract(data,'$.time.completed') end,
@@ -80,11 +80,67 @@ TOOLS = """
            json_extract(data,'$.state.metadata.sessionId') child,
            json_extract(data,'$.state.input.task_id') requested,
            json_extract(data,'$.state.input.subagent_type') target,
-           CASE WHEN json_extract(data,'$.tool')='read'
-                THEN json_extract(data,'$.state.input.filePath') END file,
+           CASE WHEN json_extract(data,'$.tool') IN ('read','write','edit')
+                THEN coalesce(json_extract(data,'$.state.input.filePath'),
+                              json_extract(data,'$.state.input.file_path')) END file,
+           CASE WHEN json_extract(data,'$.state.status')='error'
+                THEN error_group(json_extract(data,'$.state.error')) END problem,
+           CASE WHEN json_extract(data,'$.tool')='bash'
+                THEN coalesce(json_extract(data,'$.state.metadata.exit'),
+                              json_extract(data,'$.state.metadata.exitCode')) END exit_code,
            json_extract(data,'$.state.input.offset') off, json_extract(data,'$.state.input.limit') lim
       FROM part WHERE session_id=? AND json_extract(data,'$.type')='tool'
 """
+
+
+def error_group(error):
+    # 固定标签，原始错误可能包含整条命令、凭据或文件内容，不能进入报告。
+    text = str(error or "").lower()
+    for label, clues in (
+        ("授权被拒提示", ("rejected permission", "rejects permission", "permission rejected",
+                         "permission request was denied", "拒绝授权")),
+        ("权限受限提示", ("permission denied", "access is denied", "operation not permitted",
+                         "eacces", "拒绝访问", "权限不足")),
+        ("超时提示", ("timeout", "timed out", "超时")),
+        ("取消或中断", ("cancelled", "canceled", "aborted", "取消", "中断")),
+        ("命令不可用", ("command not found", "not recognized", "不是内部或外部命令", "无法将")),
+        ("路径或文件不存在", ("enoent", "no such file", "cannot find the path", "file not found",
+                              "找不到指定", "路径不存在")),
+        ("语法或引号提示", ("syntax error", "unexpected token", "parsererror", "unexpected eof",
+                           "语法错误", "缺少终止符")),
+        ("编辑匹配失败", ("oldstring not found", "multiple matches", "no match found")),
+    ):
+        if any(clue in text for clue in clues):
+            return label
+    return "原因不明"
+
+
+def file_group(path):
+    if not path:
+        return "路径缺失"
+    name = str(path).replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if name in ("task.yaml", "flow-log.md"):
+        return name
+    if name.endswith((".md", ".docx", ".pdf", ".rst", ".txt", ".html")):
+        return "其他文档 / HTML"
+    if name.endswith((".yaml", ".yml", ".xml", ".properties", ".json", ".toml", ".ini")):
+        return "配置 / XML"
+    if name.endswith((".java", ".kt", ".py", ".go", ".rs", ".js", ".ts", ".vue", ".tsx", ".jsx",
+                      ".cs", ".cpp", ".c", ".php", ".sh", ".ps1", ".sql", ".css")):
+        return "代码 / 脚本"
+    return "其他文件"
+
+
+def count_tool(stat, row):
+    stat["calls"] += 1
+    stat["errors"] += row["status"] == "error"
+    stat["nonzero"] += (row["status"] == "completed" and
+                        isinstance(row["exit_code"], int) and row["exit_code"] != 0)
+    if interval := span(row):
+        ms = interval[1] - interval[0]
+        stat["ms"] += ms
+        stat["longest"] = max(stat["longest"], ms)
+        stat["timed"] += 1
 
 
 def span(row):
@@ -116,28 +172,48 @@ def remaining(interval, waits):
 
 
 def analyze(db, root):
+    db.create_function("error_group", 1, error_group)
     tree = family(db, root)
     agents, tools = defaultdict(Counter), defaultdict(Counter)
+    per_role, files = defaultdict(Counter), defaultdict(Counter)
+    issues, slow = Counter(), []
+    yaml_writes, yaml_messages, yaml_only = defaultdict(list), defaultdict(list), defaultdict(list)
     models, own = defaultdict(set), defaultdict(list)
     dispatches, active, questions = [], [], []
     warnings = Counter()
     for sid, session in tree.items():
         messages = {m["id"]: m for m in db.execute(MESSAGES, (sid,))}
         waits, reads = defaultdict(list), set()
+        operations = defaultdict(Counter)
         fallback = session["agent"] or "未知角色"
         for t in db.execute(TOOLS, (sid,)):
             mid, name = t["message_id"], t["tool"] or "未知工具"
             role = (messages[mid]["agent"] if mid in messages else None) or fallback
-            tool = tools[name]
-            tool["calls"] += 1
+            count_tool(tools[name], t)
+            count_tool(per_role[role, name], t)
             agents[role]["tools"] += 1
-            tool["errors"] += t["status"] == "error"
+            group = "—"
+            if name in ("read", "edit", "write"):
+                group = file_group(t["file"])
+                file_stat = files[role, group]
+                file_stat[name] += 1
+                count_tool(file_stat, t)
+            writing_yaml = group == "task.yaml" and name in ("edit", "write")
+            if writing_yaml:
+                agents[role]["yaml_ok"] += t["status"] == "completed"
+            operations[mid]["yaml" if writing_yaml else "other"] += 1
+            issue = t["problem"]
+            if t["status"] == "completed" and isinstance(t["exit_code"], int) and t["exit_code"]:
+                issue = f'非零退出码 {t["exit_code"]}'
+            if issue:
+                issues[role, name, group, issue] += 1
             interval = span(t)
             if interval:
                 ms = interval[1] - interval[0]
-                tool["ms"] += ms
-                tool["longest"] = max(tool["longest"], ms)
-                tool["timed"] += 1
+                if writing_yaml:
+                    yaml_writes[role].append(interval)
+                if name not in ("task", "question"):
+                    slow.append((ms, interval[0], role, name, group, issue or t["status"] or "未知"))
                 if name in ("task", "question"):
                     waits[mid].append(interval)
                 if name == "question":
@@ -160,10 +236,19 @@ def analyze(db, root):
             models[role].add(m["model"] or "未知模型")
             stat["messages"] += 1
             stat["errors"] += m["failed"]
+            has_yaml = operations[mid]["yaml"] > 0
+            only_yaml = has_yaml and not operations[mid]["other"]
+            stat["yaml_messages"] += has_yaml
+            stat["yaml_only"] += only_yaml
             interval = span(m)
             if interval:
                 active.append(interval)
-                own[role].extend(remaining(interval, waits[mid]))
+                segments = list(remaining(interval, waits[mid]))
+                own[role].extend(segments)
+                if has_yaml:
+                    yaml_messages[role].extend(segments)
+                if only_yaml:
+                    yaml_only[role].extend(segments)
             else:
                 warnings["AI 消息缺少有效起止时间，未计时"] += 1
             for key in ("input", "output", "reasoning", "cached", "written"):
@@ -181,6 +266,10 @@ def analyze(db, root):
         raise ValueError("该会话尚无可分析的 AI 消息或工具记录。")
     for role, stat in agents.items():
         stat["own"] = duration(own[role])
+        for key, spans in (("yaml_tool_ms", yaml_writes), ("yaml_message_ms", yaml_messages),
+                           ("yaml_only_ms", yaml_only)):
+            if spans[role]:
+                stat[key] = duration(spans[role])
     calls, seen = [], set()
     for t, role, linked in sorted(dispatches, key=lambda item: item[0]["start"] or 0):
         child = t["child"]
@@ -197,6 +286,7 @@ def analyze(db, root):
         calls.append((t["start"], role, t["target"] or "未知角色", action, t["status"],
                       interval[1] - interval[0] if interval else None))
     return dict(agents=agents, tools=tools, models=models, calls=calls, warnings=warnings,
+                per_role=per_role, files=files, issues=issues, slow=sorted(slow, reverse=True)[:15],
                 children=len(tree)-1, active=duration(active), questions=duration(questions))
 
 
@@ -207,6 +297,8 @@ def stamp(ms):
 def elapsed(ms):
     if ms is None:
         return "—"
+    if ms < 1000:
+        return f"{ms}毫秒"
     minutes, seconds = divmod(ms, 60000)
     return (f"{minutes}分 " if minutes else "") + f"{seconds / 1000:.2f}秒"
 
@@ -220,6 +312,44 @@ def table(headers, rows):
         return "<tr>" + "".join(f"<{tag}>{escape(str(v))}</{tag}>" for v in cells) + "</tr>"
     return ('<div class="scroll"><table><thead>' + line("th", headers.split()) +
             "</thead><tbody>" + "".join(line("td", row) for row in rows) + "</tbody></table></div>")
+
+
+def diagnostics(result, roles):
+    state_rows = []
+    for role, s in roles:
+        counts = result["files"].get((role, "task.yaml"))
+        if counts:
+            state_rows.append((role, counts["read"], counts["edit"] + counts["write"],
+                               s["yaml_ok"], elapsed(s.get("yaml_tool_ms")), s["yaml_messages"],
+                               elapsed(s.get("yaml_message_ms")), s["yaml_only"],
+                               elapsed(s.get("yaml_only_ms"))))
+    state = table("角色 读 写入尝试 成功 写工具占用 相关消息 相关时长 仅写消息 仅写相关时长",
+                  state_rows) if state_rows else "<p>未观察到直接操作 task.yaml 的记录。</p>"
+    files = table("角色 文件类别 read edit write 失败 累计占用", (
+        (role, group, s["read"], s["edit"], s["write"], s["errors"], elapsed(s.get("ms")))
+        for (role, group), s in sorted(result["files"].items())))
+    cross = table("角色 工具 次数 工具报错 完成但非零 已计时 累计占用 最长一次", (
+        (role, name, s["calls"], s["errors"], s["nonzero"], s["timed"],
+         elapsed(s.get("ms")), elapsed(s.get("longest")))
+        for (role, name), s in sorted(result["per_role"].items(),
+                                     key=lambda row: (row[0][0], -row[1]["calls"], row[0][1]))))
+    errors = table("角色 工具 文件类别 错误线索 次数", (
+        (*key, n) for key, n in result["issues"].most_common()
+    )) if result["issues"] else "<p>未观察到工具报错或已完成命令的非零退出码。</p>"
+    slow = table("开始时间 角色 工具 文件类别 状态或线索 占用", (
+        (stamp(start), role, name, group, status, elapsed(ms))
+        for ms, start, role, name, group, status in result["slow"]))
+    return f"""
+<h2>task.yaml · 时间花在写入，还是发起写入的消息？</h2>{state}
+<p>写入尝试含 edit、write，成功只看工具完成状态。写工具占用按角色合并重叠区间，可能含授权等待，不等于磁盘耗时。
+相关消息指调用过这些写工具的 AI 消息；仅写消息是其中没有其他工具的子集。相关时长沿用角色自身口径，包含生成、网络和工具等待，不代表可节省的时间。三列时长不能相加。</p>
+<h2>文件操作分布</h2>{files}
+<p>按文件名或扩展名归类，包含失败尝试。task.yaml 和 flow-log.md 仅按同名识别。只统计直接 read / edit / write，不猜测命令、补丁或外部脚本内部的读写。</p>
+<h2>异常与退出码</h2>{errors}
+<p>工具报错按本地错误关键词分类，不是根因判定。Bash 已完成但非零单列，例如搜索无结果也可能返回非零。未记录的原因不推断。</p>
+<h2>最慢的 15 次工具调用</h2>{slow}
+<p>按单次占用排序，排除 task、question。没有独立授权时间时，不能从时长推断是否在等授权。</p>
+<details><summary>各角色的工具调用明细</summary>{cross}</details>"""
 
 
 def render(result):
@@ -263,11 +393,13 @@ section div{{padding:14px;color:#506480}}strong{{display:block;color:#126963;fon
 th,td{{text-align:right;padding:10px 15px;border-bottom:1px solid #edf1f6;font-variant-numeric:tabular-nums}}
 th:first-child,td:first-child{{text-align:left}}th{{background:#1d3959;color:white;font-weight:500}}
 tr:last-child td{{border:0}}p{{font-size:14px;color:#506480}}li{{color:#974515}}
+summary{{cursor:pointer;color:#126963;font-weight:600;margin:18px 0 10px}}
 </style><small>DEVFLOW / INSIGHTS</small><h1>会话性能分析</h1>
 <p>本机时间 · {datetime.now():%Y-%m-%d %H:%M:%S} 生成 · 单个主会话及全部后代</p>
 <section>{summary}</section><ul>{warnings}</ul>
 <h2>角色耗时</h2>{times}
 <p>消息覆盖时长取已完成时间段的并集，含工具和提问等待，不含消息间空档。自身时长从每条 AI 消息扣除 task 和 question 区间后按角色去重，仍含其他工具、网络等，并非纯推理耗时。角色并行时不能相加。缺失时间不计入。AI 消息数不等于服务端请求数。</p>
+{diagnostics(result, roles)}
 <h2>Token 与缓存</h2>{tokens}
 <p>各列独立汇总已记录值，不直接相加。读取占比 = 缓存读 ÷（输入 + 缓存读 + 缓存写），按 OpenCode 分列口径估算；仅统计三项均有记录、分母为正的消息。最后一列为有缓存读取的消息数 / 有效样本数。零值不能证明服务端缓存未命中，— 表示无数据。</p>
 <h2>子任务派发</h2>{dispatch}

@@ -103,6 +103,51 @@ class InsightsTest(unittest.TestCase):
             self.assertTrue(data["warnings"])
             self.assertEqual(data["active"], 4000)
 
+    def test_yaml_timing_and_diagnostics(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            for mid, start in [("only", 6000), ("mixed", 7000)]:
+                data = dict(role="assistant", time=dict(created=start, completed=start+1000))
+                db.execute("INSERT INTO message VALUES (?, 'root', ?)", (mid, json.dumps(data)))
+
+            def add(mid, name, start, end, path=None, error=None, code=None):
+                state = dict(status="error" if error else "completed", time=dict(start=start, end=end),
+                             input=dict(filePath=path, command="私有命令"), metadata=dict(exit=code),
+                             error=error, output="私有输出")
+                payload = dict(type="tool", tool=name, state=state)
+                db.execute("INSERT INTO part VALUES (?, 'root', ?)", (mid, json.dumps(payload)))
+
+            path = r"D:\私有目录\TASK.yaml"
+            add("only", "edit", 6100, 6300, path)
+            add("only", "edit", 6150, 6400, path, error="Permission denied: 私有错误")
+            add("mixed", "write", 7200, 7300, "/tmp/task.yaml")
+            add("mixed", "read", 7300, 7400, path)
+            add("mixed", "edit", 7400, 7500, "logs/flow-log.md")
+            add("mixed", "edit", 7550, 7600, "UserService.java")
+            add("mixed", "bash", 7600, 7700, code=1)
+            add("mixed", "bash", 7700, 7999, error="command not found: 私有错误")
+            db.commit()
+        with closing(insights.connect(self.path)) as db:
+            data = insights.analyze(db, "root")
+        role = "devflow-orchestrator"
+        stat = data["agents"][role]
+        self.assertEqual(stat["yaml_tool_ms"], 400)
+        self.assertEqual(stat["yaml_ok"], 2)
+        self.assertEqual(stat["yaml_messages"], 2)
+        self.assertEqual(stat["yaml_message_ms"], 2000)
+        self.assertEqual(stat["yaml_only"], 1)
+        self.assertEqual(stat["yaml_only_ms"], 1000)
+        self.assertEqual(data["files"][role, "task.yaml"]["read"], 1)
+        self.assertEqual(data["files"][role, "flow-log.md"]["edit"], 1)
+        self.assertEqual(data["files"][role, "代码 / 脚本"]["edit"], 1)
+        self.assertEqual(data["per_role"][role, "bash"]["errors"], 1)
+        self.assertEqual(data["per_role"][role, "bash"]["nonzero"], 1)
+        self.assertEqual(data["slow"][0][:4], (299, 7700, role, "bash"))
+        report = insights.render(data)
+        self.assertIn("命令不可用", report)
+        self.assertIn("权限受限提示", report)
+        self.assertNotIn("私有", report)
+        self.assertNotIn("UserService", report)
+
     def test_unavailable(self):
         self.assertNotEqual(self.run_cli("--session", "missing").returncode, 0)
         self.path = self.directory / "不存在.db"
