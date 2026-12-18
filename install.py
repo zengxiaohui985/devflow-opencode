@@ -12,7 +12,7 @@ import tempfile
 
 KIT = Path(__file__).resolve().parent
 sys.path.insert(0, str(KIT / "opencode/scripts"))
-from devflow_workspace import check, configured_root, plain, validate_root
+from devflow_workspace import API_ENV, api_library, check, configured_root, plain, validate_root
 
 PRIMARY = "devflow-orchestrator"
 AGENTS = {PRIMARY, "devflow-requirement", "devflow-design", "devflow-development",
@@ -26,6 +26,7 @@ CODE_ROLES = {"devflow-design", "devflow-development", "devflow-code-review", "d
 TOOLS = {
     "fetch": ("devflow-tongban-zentao-fetch", "fetch.py"),
     "report": ("devflow-tongban-code-review-report", "render_review_report.py"),
+    "api-docs": ("devflow-tongban-api-docs", "merge_api_docs.py"),
 }
 
 
@@ -81,11 +82,13 @@ def path_patterns(path):
     return sorted(values)
 
 
-def render_agent(name, template, cfg, root, projects, locations):
+def render_agent(name, template, cfg, root, projects, locations, library):
     header, body = template.split("\n---\n", 1)
     folders = [root]
     if name in CODE_ROLES:
         folders.extend(projects)
+    if name == "devflow-delivery":
+        folders.append(library)
     skills = re.findall(r"^    (devflow-tongban-[a-z-]+): allow$", header, re.M)
     folders.extend(locations[key] for key in skills)
     if "__DEVFLOW_COMMAND__" in template:
@@ -99,7 +102,7 @@ def render_agent(name, template, cfg, root, projects, locations):
     if name == "devflow-development":
         # 开发角色有代码写权限；不能借跨目录许可改工作区或已安装的规则。
         denied = set()
-        for folder in [root, cfg, *(locations[k] for k in skills)]:
+        for folder in [root, cfg, library, *(locations[k] for k in skills)]:
             for pattern in path_patterns(folder):
                 sep = pattern[-2]
                 denied.add(pattern)
@@ -151,12 +154,16 @@ def check_package():
 
 def payload(cfg, root=None, projects=(), locations=None):
     root = root or configured_root()
+    library = safe_path(api_library())
+    for protected in (root, cfg, KIT, *projects):
+        check(not library.is_relative_to(protected) and not protected.is_relative_to(library),
+              f"接口库不能与工作区、配置、安装包或可信工程重叠：{protected}")
     locations = locations or {name: cfg / "skills" / name for name in SKILLS}
     files = {}
     for name in AGENTS:
         rel = Path("agents") / (name + ".md")
         template = (KIT / "opencode" / rel).read_text(encoding="utf-8")
-        files[rel] = render_agent(name, template, cfg, root, projects, locations)
+        files[rel] = render_agent(name, template, cfg, root, projects, locations, library)
     rel = Path("scripts/devflow_workspace.py")
     files[rel] = (KIT / "opencode" / rel).read_bytes()
     source = KIT / "devflow-skills"
@@ -167,7 +174,7 @@ def payload(cfg, root=None, projects=(), locations=None):
             plain(p)
             if p.is_file() and p.suffix in {".md", ".py", ".html"}:
                 files[p.relative_to(source)] = p.read_bytes()
-    for suffix in ("api-docs/references/接口文档模板.md",
+    for suffix in ("api-docs/references/接口文档模板.md", "api-docs/scripts/merge_api_docs.py",
                    "code-review-report/assets/sql-review-report-template.html",
                    "zentao-fetch/scripts/fetch.py"):
         check(Path("skills/devflow-tongban-" + suffix) in files, f"安装包不完整：{suffix}")
@@ -177,6 +184,7 @@ def payload(cfg, root=None, projects=(), locations=None):
         tools[action] = {"path": str(locations[name] / "scripts" / entry),
                          "hashes": {p.name: sha256(data).hexdigest() for p, data in files.items()
                                     if p.parent == base and p.suffix == ".py"}}
+    tools["api-docs"]["library"] = str(library)
     files[Path("scripts/devflow-tools.json")] = json.dumps(tools, sort_keys=True).encode()
     return files
 
@@ -305,23 +313,23 @@ def windows_value(name=ENV):
         return None
 
 
-def workspace_setting():
+def directory_setting(name):
     """旧终端可能未继承安装时保存的 Windows 用户变量。"""
-    current = os.environ.get(ENV, "").strip()
+    current = os.environ.get(name, "").strip()
     if sys.platform != "win32":
         return current
-    saved = (windows_value() or "").strip()
+    saved = (windows_value(name) or "").strip()
     if current and saved:
         check(Path(current).resolve() == Path(saved).resolve(),
-              f"当前终端 {ENV}={current} 与 Windows 用户变量 {saved} 不同，"
-              "请核对工作区并重新打开终端或 IDE。")
+              f"当前终端 {name}={current} 与 Windows 用户变量 {saved} 不同，"
+              "请核对目录并重新打开终端或 IDE。")
     if not current and saved:
-        print(f"当前终端未继承 {ENV}，本次使用 Windows 用户变量：{saved}", flush=True)
+        print(f"当前终端未继承 {name}，本次使用 Windows 用户变量：{saved}", flush=True)
     return current or saved
 
 
 def prepare_workspace():
-    path = workspace_setting()
+    path = directory_setting(ENV)
     check(path, f"未配置 {ENV}，请先安装 DevFlow 或核对已保存的工作区设置。")
     root = validate_root(path)
     # 只影响本次命令及其子进程，不修改父终端或持久化配置。
@@ -360,6 +368,7 @@ def verify(cfg, root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", help="任务成果根目录的绝对路径")
+    parser.add_argument("--api-docs", help="指定或更换本地接口文档库的绝对路径，不搬迁旧文件")
     parser.add_argument("--projects", help="可信代码根目录列表，Windows 用分号，macOS 用冒号")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="仅核对当前已安装版本和环境")
@@ -372,7 +381,7 @@ def main():
         check(not args.workspace, "检查或更新使用已有工作区，不接受 --workspace")
         root = prepare_workspace()
     else:
-        path = args.workspace or workspace_setting() or input(
+        path = args.workspace or directory_setting(ENV) or input(
             "请输入需求工作区绝对路径，例如 D:\\devflow（不要选代码仓库）：").strip().strip('"')
         root = validate_root(path, creating=True)
     cfg = config_dir()
@@ -383,6 +392,13 @@ def main():
           "配置目录和需求工作区不能重叠")
     check(not root.is_relative_to(KIT) and not KIT.is_relative_to(root),
           "请将安装包与需求工作区分开")
+    check(not args.check or args.api_docs is None, "--check 不接受 --api-docs")
+    path = args.api_docs if args.api_docs is not None else directory_setting(API_ENV)
+    if not path and not args.check and sys.stdin.isatty():
+        path = input(r"请输入独立接口库绝对路径，例如 D:\ai-work\接口文档（已有库填原路径）：").strip().strip('"')
+    os.environ[API_ENV] = path
+    library = api_library()
+    print(f"本地接口文档库：{library}")
     print(f"OpenCode：{cfg}\n工作区：{root}")
     print("可信代码根目录：" + (project_value or "无，其他仓库按需授权"))
     locations = {name: cfg / "skills" / name for name in SKILLS}
@@ -404,10 +420,13 @@ def main():
         root.mkdir(parents=True, exist_ok=True)
         os.environ[ENV] = str(root)
         sync_files(cfg, files, lambda: verify(cfg, root), update=args.update, projects=projects)
+        if os.name == "nt" and windows_value(API_ENV) != str(library):
+            persist_windows(library, API_ENV)
+            print(f"已更新 {API_ENV}，请完全退出终端、IDE 和 OpenCode 后重新打开。")
         if os.name == "nt" and windows_value(PROJECTS) != project_value:
             persist_windows(project_value, PROJECTS)
             print("已更新 DEVFLOW_PROJECTS，请重启终端和 OpenCode。")
-    if not args.check and not args.update:
+    if not args.check and (not args.update or os.name != "nt"):
         if os.name == "nt":
             persist_windows(root)
             print("已设置 Windows 用户变量。请完全退出终端、IDE 和 OpenCode 后重新打开。")
@@ -415,6 +434,7 @@ def main():
             import shlex
             print("请在启动 OpenCode 的终端执行，长期使用可加入 shell 配置：")
             print(f"export {ENV}={shlex.quote(str(root))}")
+            print(f"export {API_ENV}={shlex.quote(str(library))}")
             print(f"export {PROJECTS}={shlex.quote(project_value)}")
     print("检查通过：1 个总指挥、5 个子角色、7 个 Skill、工作区脚本。")
 

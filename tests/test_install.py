@@ -28,7 +28,9 @@ class InstallTests(unittest.TestCase):
         self.cfg = self.base / "全局 配置"
         self.work = self.base / "需求 工作区"
         self.work.mkdir()
-        env = patch.dict(os.environ, {"DEVFLOW_WORKSPACE": str(self.work)})
+        self.library = self.base / "接口 文档"
+        env = patch.dict(os.environ, {"DEVFLOW_WORKSPACE": str(self.work),
+                                     "DEVFLOW_API_DOCS": str(self.library)})
         env.start()
         self.addCleanup(env.stop)
 
@@ -89,6 +91,7 @@ class InstallTests(unittest.TestCase):
             self.assertIn('  external_directory:\n    "*": ask', rules)
             self.assertIn(self.work.as_posix() + '/*": allow', rules)
             self.assertEqual(repo.as_posix() + '/*": allow' in rules, name in installer.CODE_ROLES)
+            self.assertEqual(self.library.as_posix() + '/*": allow' in rules, name == "devflow-delivery")
             for key, path in locations.items():
                 self.assertEqual(path.as_posix() + '/*": allow' in rules, key + ": allow" in header)
             self.assertNotIn("*fetch.py", header)
@@ -100,6 +103,28 @@ class InstallTests(unittest.TestCase):
                 self.assertIn('"git commit -m *": ask', header)
             if name == "devflow-development":
                 self.assertIn(self.work.as_posix() + '/*": deny', header)
+
+    def test_api_library_boundaries(self):
+        repo = self.base / "代码"
+        repo.mkdir()
+        (repo / ".git").mkdir()
+        for path in ("", "相对目录", str(Path.home()), str(self.base), str(self.work / "接口"),
+                     str(self.cfg / "接口"), str(repo / "接口"), str(self.library / "*")):
+            with self.subTest(path=path), patch.dict(os.environ, {installer.API_ENV: path}):
+                with self.assertRaises(ValueError):
+                    installer.payload(self.cfg)
+        with self.assertRaisesRegex(ValueError, "重叠"):
+            installer.payload(self.cfg, self.work, [self.library / "工程"])
+
+    def test_windows_api_directory(self):
+        os.environ.pop(installer.API_ENV)
+        with patch.object(sys, "platform", "win32"), \
+                patch.object(installer, "windows_value", return_value=str(self.library)) as registry:
+            self.assertEqual(installer.directory_setting(installer.API_ENV), str(self.library))
+            registry.assert_called_once_with("DEVFLOW_API_DOCS")
+            os.environ[installer.API_ENV] = str(self.base / "旧库")
+            with self.assertRaisesRegex(ValueError, "不同"):
+                installer.directory_setting(installer.API_ENV)
 
     def test_bound_tools(self):
         task = self.work / ".pending-77914"

@@ -32,13 +32,13 @@
 
 ## 前端联调接口文档
 
-[devflow-tongban-api-docs](skills/devflow-tongban-api-docs/SKILL.md) 根据最终对外契约和变更前基线生成[通办接口文档](skills/devflow-tongban-api-docs/references/接口文档模板.md)。按代理工程分组，只给前端实际相对路径、参数、报文及必要联调约束。不依赖个人目录、固定的代理映射或其他模板 Skill。
+[devflow-tongban-api-docs](skills/devflow-tongban-api-docs/SKILL.md) 根据前端可见契约和基线增量维护本地单篇，缺档补建，使用[合并脚本](skills/devflow-tongban-api-docs/scripts/merge_api_docs.py)按本次入口清单生成[通办接口文档](skills/devflow-tongban-api-docs/references/接口文档模板.md)。按代理工程分组，只给前端实际相对路径、参数、报文及必要联调约束。不依赖个人目录、固定的代理映射或其他模板 Skill。
 
 | 待实测场景 | 预期 |
 |---|---|
 | 代理将外部 `/api/v1/items/{id}` 转发到内部 `/items/{id}` | 只展示外部相对路径，保留 Path 参数，不展示主机或下游地址 |
 | 下游新增字段，代理没有改动 | 透传到前端则记为修改并给完整契约；被过滤则不出文档 |
-| 两个代理对外暴露相同路径 | 不跨工程合并，分别按实际请求和响应记录 |
+| 两个代理对外暴露相同路径 | 合并件中按代理分组，各有独立单篇，不混淆字段 |
 | 仅改内部逻辑，前端契约不变 | 不产生空文件，不把历史文档当成本次成果 |
 | 旧接口废弃或已删除 | 废弃但可用的保留完整契约，已删除的仅给旧入口及已确认的替代信息 |
 

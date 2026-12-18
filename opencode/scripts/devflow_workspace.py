@@ -10,6 +10,8 @@ import re
 import stat
 import sys
 
+API_ENV = "DEVFLOW_API_DOCS"
+
 
 def check(condition, message):
     if not condition:
@@ -42,6 +44,21 @@ def configured_root():
     path = os.environ.get("DEVFLOW_WORKSPACE")
     check(path and path.strip(), "未设置 DEVFLOW_WORKSPACE，请先指定需求工作区并重启 OpenCode")
     return validate_root(path)
+
+
+def api_library():
+    path = os.environ.get(API_ENV, "").strip()
+    check(path, f"未设置 {API_ENV}，请用 install.py --update --api-docs 指定接口库并重启 OpenCode")
+    folder = Path(path)
+    check(folder.is_absolute() and ".." not in folder.parts and not any(c in path for c in "*?\r\n\0"),
+          f"{API_ENV} 必须是无通配符的绝对目录")
+    folder = plain(folder).resolve()
+    check(not Path.home().resolve().is_relative_to(folder) and folder != folder.parent,
+          "接口库不能使用盘符根目录、用户主目录或其上级")
+    check(not folder.exists() or folder.is_dir(), f"接口文档库路径被文件占用：{folder}")
+    check(not any((p / ".git").exists() for p in (folder, *folder.parents)),
+          "接口文档库不能位于 Git 仓库内")
+    return folder
 
 
 def workspace(path):
@@ -104,6 +121,14 @@ def run_tool(args):
                root.name.startswith(args.story_id + "-")), "禅道编号与工作区不符")
         output = plain(root / "01-requirement")
         cmd.extend(["--story-id", args.story_id, "--attachment-dir", str(output)])
+    elif args.action == "api-docs":
+        registry = plain(Path(__file__).with_name("devflow-tools.json"))
+        library = api_library()
+        check(library == Path(json.loads(registry.read_text(encoding="utf-8"))["api-docs"]["library"]),
+              f"{API_ENV} 与安装时绑定的路径不一致，请核对后运行 install.py --update 并重启 OpenCode")
+        check(not library.is_relative_to(root.parent) and not root.parent.is_relative_to(library),
+              "接口文档库与工作区必须分开")
+        cmd.extend([args.operation, str(library)])
     else:
         output = plain(root / "03-review")
         cmd.extend(["--input", "-", "--output-dir", str(output)])
@@ -129,9 +154,12 @@ def main():
     fetch.add_argument("workspace")
     fetch.add_argument("--story-id", required=True)
     commands.add_parser("report").add_argument("workspace")
+    api = commands.add_parser("api-docs")
+    api.add_argument("operation", choices=["inspect", "merge"])
+    api.add_argument("workspace")
     args = parser.parse_args()
     try:
-        if args.action in ("fetch", "report"):
+        if args.action in ("fetch", "report", "api-docs"):
             sys.exit(run_tool(args))
         if args.action == "root":
             result = {"workspace_root": str(configured_root())}

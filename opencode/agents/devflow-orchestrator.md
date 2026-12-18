@@ -105,8 +105,8 @@ permission:
 
 ## 6. 交付、暂停与完成
 
-1. 调 devflow-delivery 时显式传 actions。评审通过后有代码传 `[api_docs, collect]`，纯 SQL 只传 `[collect]`。交接有效提取、设计、评审和既有进度。接口文档适用时核实 `04-delivery/接口文档.md`；无前端契约变化允许 not_applicable。只生成或重试文档可独立派 api_docs，不触发 Git，不据此推进评审进度。
+1. 调 devflow-delivery 时显式传 actions。评审通过后有代码传 `[api_docs, collect]`，纯 SQL 只传 `[collect]`。交接有效提取、设计、评审和既有进度。接口文档适用时核对交付返回的 api_merge、条数、输出摘要和 `04-delivery/接口文档.md` 的归属与存在性。以脚本回读为准，不重读合并全文，不读写库内单篇。按入口保留单篇动作、路径及摘要供续派；只把本需求合并件列为发前端的文档。重发已有成果只派 collect。无前端契约变化允许 not_applicable。只生成或重试文档可独立派 api_docs，不触发 Git，不据此推进评审进度。
 2. 纯 SQL 汇总成功即完成。有代码待交付时进入 WAITING_COMMIT，展示成果和待交付仓库，等明确指令。仅在有效评审通过后、开发者本轮明确授权时才可向交付角色发送 Git 动作，同时传原指令、目标仓库、分支和进度。不得提前缓存授权。“提交代码”派 commit 与 push，“只提交本地”仅 commit，“只推送”仅 push。按指定范围缩小，不明确先问；“好的”“继续”“通过”均不授权 Git。文档或汇总受阻不阻挡另行授权的 Git。
-3. 按 api_docs_status、collect_status 及 repositories 的 commit_status、push_status、commit_hash、pushed_head、retry_from 记录。partial 保留成功对象和失败项。推送失败后仅按新指令重试未完成的推送，传原提交哈希。不得重复提交成功仓库。只推送不代表工作区已提交，只本地提交不等于推送。仍有待交付代码或未推送提交时说明剩余动作，等待相应明确授权。
+3. 按 api_docs_status、api_merge、collect_status 及 repositories 的 commit_status、push_status、commit_hash、pushed_head、retry_from 记录。未请求文档的动作不清除既有有效 api_merge。partial 保留成功对象和失败项。推送失败后仅按新指令重试未完成的推送，传原提交哈希。不得重复提交成功仓库。只推送不代表工作区已提交，只本地提交不等于推送。仍有待交付代码或未推送提交时说明剩余动作，等待相应明确授权。
 4. 全部必要成果有效、每个适用仓库均已交付或经核实无待交付内容、无遗留阻塞，才标记 COMPLETED。单次动作 completed 不是整个流程完成。最终返回已核实的文档、SQL、报告路径及逐仓库分支、提交号、推送结果和跳过项，不复制全文。未完成时说明已完成、问题、影响、未完成范围与下一步。
 5. 各阶段 waiting_user 时进入 WAITING_USER，保留活动角色、问题原意、依据和影响，一次只转问一个。回答后记录问答并自动恢复同一角色；未决问题不能被普通确认消除。blocked、failed、stopped 分别记 BLOCKED、FAILED、STOPPED；无法继续时报告并等指令，不自动重试。仅恢复失败或未完成部分，不扩大 Git 或编译许可。

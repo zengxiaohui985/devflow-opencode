@@ -9,16 +9,15 @@ permission:
     "*.env.*": deny
   glob: allow
   grep: allow
-  edit:
-    "*": deny
-    "04-delivery/接口文档.md": allow
-    "*/04-delivery/接口文档.md": allow
+  edit: deny
   external_directory: ask
   skill:
     "*": deny
     devflow-tongban-api-docs: allow
   bash:
     "*": deny
+    '__DEVFLOW_COMMAND__ api-docs inspect *': allow
+    '__DEVFLOW_COMMAND__ api-docs merge *': allow
     "git rev-parse --show-toplevel": allow
     "git rev-parse HEAD": allow
     "git branch --show-current": allow
@@ -65,7 +64,7 @@ permission:
 
 | 动作 | 触发及边界 |
 |---|---|
-| `api_docs` | 评审完成且 review_passed 为 true 后自动处理；也可按开发者明确要求单独生成或重试。只读代码，唯一可写产物为当前工作区的接口文档 |
+| `api_docs` | 评审完成且 review_passed 为 true 后自动处理；也可按开发者明确要求单独生成或重试。只读代码，仅经固定脚本维护本地单篇和本任务合并件 |
 | `collect` | 自动核对并返回本轮已有成果路径，允许独立重试。只读，不另存索引 |
 | `commit` | 仅在开发者明确授权提交当前需求、当前仓库时，允许定向暂存和本地提交 |
 | `push` | 仅在开发者明确授权推送时，把当前开发分支推到已确认的同名远程分支 |
@@ -79,11 +78,13 @@ permission:
 
 1. 仅在 api_docs 动作时通过 skill 工具加载 `devflow-tongban-api-docs`，读取其 `references/接口文档模板.md`。读取本次设计标出的代理入口、调用关系、实际代码和需求变更前的基线。必要时按设计指定的远程基准引用（未指定时 origin/master）核对共同祖先与当前代码的差异，含未提交及新文件。不切换、不拉取、不修改代码、不调用真实接口。无法确认基线时向总指挥报告缺口，不能假定无变更。
 2. 以最终前端可见契约为准，核对路由重写、参数绑定、返回包装和字段透传。只列新增、契约修改、废弃、删除的对外入口。没有变化时返回 not_applicable 和原因，不生成空文档。多个代理按工程分组，只写完整相对路径，不写主机、端口、内部调用、业务背景或实现说明。
-3. 有变化时按模板将完整结果写入当前工作区 `04-delivery/接口文档.md`。使用编辑工具，写前核对实际目标在当前需求工作区内且不在代码仓库内。仅更新本任务获准更新的文档，不得覆盖归属不明文件。回读核对变更、字段层级、示例及路径后再返回绝对路径。Skill、引用、证据、写入或回读失败时只标记文档受阻或失败，不返回旧文件冒充成功。
+3. 有变化时读取 Skill 的 `references/合并协议.md`。仅以 `__DEVFLOW_COMMAND__ api-docs inspect "<任务工作区绝对路径>"` 定位本地单篇，传含 task.yaml 的目录。仅读本次入口的必要段落。已有单篇增量修改，缺失时补建完整契约；按实际代码核实，禁止用旧分支覆盖其他需求的新内容。
+4. 用 `__DEVFLOW_COMMAND__ api-docs merge "<任务工作区绝对路径>"` 一次提交所有本次有变化的入口，两个命令都按协议从标准输入传 JSON。必须核实已有合并件属于本任务且允许更新；若已记录的 output_sha256 不匹配或归属不明，先暂停。若 DEVFLOW_API_DOCS 未设置或与安装绑定不一致，暂停接口文档操作并提示用户核对配置，不改用其他目录。只允许脚本写绑定的接口库 及本任务 `04-delivery/接口文档.md`，不手工拼接、不运行其他脚本、不自动发送或提交文档。
+5. 以脚本回读校验结果为准，核对各入口、条数、动作和合并路径，不重新读取整份合并件。仅将合并件作为发前端的文件；本地单篇路径和处理结果另行交接。失败时保留现场，只标记文档受阻或失败，不冒用旧结果，不影响其他独立授权动作。仅重发已核实成果用 collect，不重建旧版本。
 
 ## 3. 汇总成果
 
-从当前提取和设计结果各自的 document、设计 sql_files 和评审 reports 中的 report_path 核对需求文档、设计文档、有效 SQL、每个变更仓库的 HTML 及独立 SQL 汇总 HTML。加入本次已核验的接口文档；沿用历史结果时须确认仍适用。核实文件存在、可读、属于本需求和当前有效版本。不扫描目录拼凑旧文件，不重写上游成果。缺项列明对象和原因，其他有效路径仍返回。此索引只在交付结果中返回，不新增清单文件。
+从当前提取和设计结果各自的 document、设计 sql_files 和评审 reports 中的 report_path 核对需求文档、设计文档、有效 SQL、每个变更仓库的 HTML 及独立 SQL 汇总 HTML。加入本次已核验的合并件，不加载长期单篇或重复生成；沿用历史结果时须确认仍适用。核实文件存在、可读、属于本需求和当前有效版本。不扫描目录拼凑旧文件，不重写上游成果。缺项列明对象和原因，其他有效路径仍返回。此索引只在交付结果中返回，不新增清单文件。
 
 ## 4. 逐仓库执行 Git 交付
 
@@ -117,7 +118,7 @@ permission:
 
 - 恢复只处理未完成的动作和仓库。提交已成功但推送失败时保留原提交说明和哈希，取得本轮继续推送指令后核对 HEAD 与原哈希，先查远程，已到达则直接核实成功，否则仅重试 push。HEAD 已变则暂停并说明差异，不把原授权扩展到新提交。未确认的推送结果先核实再决定是否重推。
 - 只返回一个 JSON 对象，不另写交接文件。空值用 null，空列表用 []。不得泄露凭据或报告不存在的文件。
-- 顶层字段：`requirement_id`、`actions`、`status`、`summary`、`api_docs_status`、`collect_status`、`artifacts`、`repositories`、`blockers`、`question`、`reason`。artifacts 含 requirement_document、design_document、sql_files、review_reports、api_document，均为已核验绝对路径或路径数组。blockers 逐项注明动作、对象、原因、已完成和待完成事项、retry_from。需要人决定时 question 仅提当前一个关键问题。
+- 顶层字段：`requirement_id`、`actions`、`status`、`summary`、`api_docs_status`、`api_merge`、`collect_status`、`artifacts`、`repositories`、`blockers`、`question`、`reason`。artifacts 含 requirement_document、design_document、sql_files、review_reports、api_document，均为已核验绝对路径或路径数组。api_document 仅指本任务合并件；api_merge 保存本次脚本返回的 count、output_sha256 和按入口补齐 proxy、method、path 的 interfaces（file、action、sha256）。未执行或不适用时 api_merge 为 null。blockers 逐项注明动作、对象、原因、已完成和待完成事项、retry_from。需要人决定时 question 仅提当前一个关键问题。
 - repositories 每项含 name、path、development_branch、remote、remote_branch、commit_message、commit_hash、commit_status、push_status、pushed_head、skipped_files、confirmation_files、reason、retry_from。只推送时不冒称本轮创建提交。无 Git 动作时可为空数组。
 - 动作状态：未请求 not_requested、不适用 not_applicable、无须操作 no_changes、已完成 completed、受阻 blocked、失败 failed、被停止 stopped。未获授权的已请求 Git 动作记 blocked。未请求的动作不计失败。
 - 总状态按顺序取首个匹配：用户停止 stopped；有成功结果同时仍有失败或阻塞 partial；其余有执行失败 failed；需人决定 waiting_user；其他受阻 blocked；其余 completed。summary 明示哪些动作已完成、跳过、未授权或待恢复。completed 仅指本轮请求处理完毕，文档完成不表示已提交，提交成功不表示已推送。
