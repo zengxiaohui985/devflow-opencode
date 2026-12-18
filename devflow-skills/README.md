@@ -8,7 +8,7 @@
 
 [devflow-tongban-zentao-fetch](skills/devflow-tongban-zentao-fetch/SKILL.md) 是独立工具，按编号或地址获取单条需求。当前正文和操作记录里的评论分别返回，保留评论作者、时间和图片。只下载附件与内嵌图片，不解析业务、不输出需求说明文档。
 
-运行 `python3 -B scripts/test_zentao_fetch.py` 可在本目录离线验证获取脚本。本目录随私有仓库一起发布。
+运行 `python3 -B scripts/test_zentao_fetch.py` 可在本目录离线验证获取脚本。本目录随 devflow-opencode 一起发布。
 
 ## 需求解析
 

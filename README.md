@@ -6,7 +6,7 @@
 
 ## Windows 首次安装
 
-准备好 Git、Python 3.10+ 和已配置模型的 OpenCode。用有本仓库访问权限的 GitHub 账号登录。以下命令在安装源的上级目录运行，例如 D:\Tools；不要选业务仓库或需求工作区。
+准备好 Git、Python 3.10+ 和已配置模型的 OpenCode。如 Git 提示登录，请使用有访问权限的账号。以下命令在安装源的上级目录运行，例如 D:\Tools；不要选业务仓库或需求工作区。
 
 ```powershell
 git clone https://github.com/zengxiaohui985/devflow-opencode.git
@@ -38,8 +38,9 @@ opencode --agent devflow-orchestrator
 
 ## 资料
 
+- [系统技术设计](docs/04-系统技术设计.md) · [离线手册](docs/DevFlow使用与维护手册.html)
 - [Windows 与 macOS 使用手册](docs/02-使用手册.md) · [架构与流程图](docs/01-总体架构.md)
 - [维护与验收](docs/03-维护与验收.md) · [变更记录](CHANGELOG.md)
 - [六个 Agent](opencode/agents/) · [七个 Skill](devflow-skills/README.md)
 
-试运行版。Mac 隔离工具验证不代表 Windows 实机或模型端到端测试通过。请保持仓库私有；不要提交凭据、真实需求、评审产物或业务仓库。
+试运行版。Mac 隔离工具验证不代表 Windows 实机或模型端到端测试通过。不要提交凭据、真实需求、评审产物或业务仓库。

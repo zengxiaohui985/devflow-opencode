@@ -1,8 +1,11 @@
 """隔离回归：不写真实 OpenCode 配置或 Windows 用户变量。"""
 import importlib.util
+import json
 import os
 from argparse import Namespace
 from pathlib import Path, PureWindowsPath
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -12,6 +15,9 @@ spec = importlib.util.spec_from_file_location("installer", KIT / "install.py")
 installer = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(installer)
 import devflow_workspace as helper
+update_spec = importlib.util.spec_from_file_location("updater", KIT / "update.py")
+updater = importlib.util.module_from_spec(update_spec)
+update_spec.loader.exec_module(updater)
 
 
 class InstallTests(unittest.TestCase):
@@ -33,6 +39,10 @@ class InstallTests(unittest.TestCase):
         agent = files[Path("agents/devflow-orchestrator.md")].decode()
         self.assertNotIn("__DEVFLOW_COMMAND__", agent)
         self.assertIn(installer.helper_command(self.cfg) + " root", agent)
+        # 安装器展开路径与命令后，保留会话绑定和工具参数示例。
+        self.assertIn('agent_sessions["devflow-design"].task_id', agent)
+        self.assertIn("<task id=", agent)
+        self.assertIn("subagent_type", agent)
 
     def test_windows_patterns(self):
         folder = PureWindowsPath(r"D:\业务 代码\项目")
@@ -137,6 +147,54 @@ class InstallTests(unittest.TestCase):
         (self.work / ".git").mkdir()
         with self.assertRaises(ValueError):
             helper.validate_root(self.work / "tasks", creating=True)
+
+    def test_windows_update_inherits_saved_workspace(self):
+        os.environ.pop(installer.ENV)
+        head = "a" * 40
+        git_results = [str(KIT), "main", next(iter(updater.ORIGINS)), "", "", head, head, head, ""]
+        with patch.object(sys, "platform", "win32"), \
+                patch.object(sys, "path", sys.path.copy()), \
+                patch.dict(sys.modules, {"install": installer}), \
+                patch.object(updater, "git", side_effect=git_results) as git, \
+                patch.object(installer, "windows_value", return_value=str(self.work)), \
+                patch.object(installer, "persist_windows") as persist:
+            updater.refresh()
+            git.assert_called_with("merge", "--ff-only", head)
+            persist.assert_not_called()
+        # 使用真正的隔离 Python 子进程核实工作区脚本能读到该变量。
+        result = subprocess.check_output(
+            [sys.executable, "-I", "-B", str(KIT / "opencode/scripts/devflow_workspace.py"), "root"],
+            encoding="utf-8")
+        self.assertEqual(Path(json.loads(result)["workspace_root"]), self.work)
+
+    def test_windows_workspace_conflict_or_missing(self):
+        with patch.object(sys, "platform", "win32"), \
+                patch.object(installer, "windows_value", return_value=str(self.base)):
+            with self.assertRaisesRegex(ValueError, "不同"):
+                installer.prepare_workspace()
+            self.assertEqual(os.environ[installer.ENV], str(self.work))
+        with patch.object(sys, "platform", "win32"), \
+                patch.object(installer, "windows_value", return_value=None):
+            self.assertEqual(installer.prepare_workspace(), self.work)
+            os.environ[installer.ENV] = "  "
+            with self.assertRaisesRegex(ValueError, "未配置 DEVFLOW_WORKSPACE"):
+                installer.prepare_workspace()
+
+    def test_windows_invalid_saved_workspace_not_created(self):
+        os.environ.pop(installer.ENV)
+        missing = self.base / "未挂载"
+        with patch.object(sys, "platform", "win32"), \
+                patch.object(installer, "windows_value", return_value=str(missing)):
+            with self.assertRaises(FileNotFoundError):
+                installer.prepare_workspace()
+        self.assertNotIn(installer.ENV, os.environ)
+        self.assertFalse(missing.exists())
+
+    def test_non_windows_workspace_ignores_registry(self):
+        with patch.object(sys, "platform", "darwin"), \
+                patch.object(installer, "windows_value") as registry:
+            self.assertEqual(installer.prepare_workspace(), self.work)
+            registry.assert_not_called()
 
     def test_managed_update(self):
         rel = Path("agents/devflow-test.md")

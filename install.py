@@ -305,6 +305,30 @@ def windows_value(name=ENV):
         return None
 
 
+def workspace_setting():
+    """旧终端可能未继承安装时保存的 Windows 用户变量。"""
+    current = os.environ.get(ENV, "").strip()
+    if sys.platform != "win32":
+        return current
+    saved = (windows_value() or "").strip()
+    if current and saved:
+        check(Path(current).resolve() == Path(saved).resolve(),
+              f"当前终端 {ENV}={current} 与 Windows 用户变量 {saved} 不同，"
+              "请核对工作区并重新打开终端或 IDE。")
+    if not current and saved:
+        print(f"当前终端未继承 {ENV}，本次使用 Windows 用户变量：{saved}", flush=True)
+    return current or saved
+
+
+def prepare_workspace():
+    path = workspace_setting()
+    check(path, f"未配置 {ENV}，请先安装 DevFlow 或核对已保存的工作区设置。")
+    root = validate_root(path)
+    # 只影响本次命令及其子进程，不修改父终端或持久化配置。
+    os.environ[ENV] = str(root)
+    return root
+
+
 def persist_windows(root, name=ENV):
     import ctypes
     import winreg
@@ -346,9 +370,9 @@ def main():
     check_package()
     if args.check or args.update:
         check(not args.workspace, "检查或更新使用已有工作区，不接受 --workspace")
-        root = configured_root()
+        root = prepare_workspace()
     else:
-        path = args.workspace or os.environ.get(ENV) or input(
+        path = args.workspace or workspace_setting() or input(
             "请输入需求工作区绝对路径，例如 D:\\devflow（不要选代码仓库）：").strip().strip('"')
         root = validate_root(path, creating=True)
     cfg = config_dir()
