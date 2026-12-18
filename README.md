@@ -36,6 +36,26 @@ opencode --agent devflow-orchestrator
 
 只从本仓库 main 快进，再同步到 OpenCode。仅 git pull 不会更新运行副本。安装源有改动、运行文件被手工修改或外部同名技能不匹配时停止，不强行覆盖。用户工作区和业务仓库不参与更新。完成后重启 OpenCode。
 
+## 本地会话分析（可选）
+
+在克隆目录执行单文件脚本 [insights.py](insights.py)，只需 Python 3.10+ 和支持 JSON 的 SQLite。无需启动 OpenCode 或配置模型。macOS 用 `python3` 替换 `py -3`。
+
+```powershell
+py -3 -I -B .\insights.py
+```
+
+根据最近更新时间选择主会话序号，回车生成报告，再用浏览器打开输出的 HTML。默认写入用户目录下的 `DevFlow-Insights`，不会覆盖已有文件。列表不显示标题，可用 `--search` 匹配标题中的需求编号；标题没有编号时去掉筛选。非交互终端请用 `--session` 指定主会话 ID。
+
+```powershell
+py -3 -I -B .\insights.py --devflow --search 77914
+py -3 -I -B .\insights.py --list --limit 50
+py -3 -I -B .\insights.py --session <主会话ID> --output 'D:\报告\本次分析.html'
+```
+
+默认读取 `OPENCODE_DB` 或用户数据目录下的 `opencode/opencode.db`。找不到记录时，在运行该需求的电脑上用 `opencode db path` 核实位置，给脚本加 `--db "数据库完整路径"`。按 OpenCode 1.18.31 的本地表结构验证，其他版本可能不同。
+
+报告是单个主会话及其后代的只读快照，不跨主会话合并需求。只展示角色、模型、工具、时间及用量等统计，不展示对话、工具正文和文件路径。消息覆盖时长、角色自身时长和工具占用有重叠，不能相加；缓存数据取决于服务上报，不等于模型服务端命中率。
+
 ## 资料
 
 - [系统技术设计](docs/04-系统技术设计.md) · [离线手册](docs/DevFlow使用与维护手册.html)
