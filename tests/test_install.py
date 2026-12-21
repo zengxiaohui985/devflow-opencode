@@ -36,11 +36,15 @@ class InstallTests(unittest.TestCase):
 
     def test_payload(self):
         files = installer.payload(self.cfg)
-        self.assertEqual(sum(p.name == "SKILL.md" for p in files), 7)
+        self.assertEqual(sum(p.name == "SKILL.md" for p in files), 8)
+        self.assertIn(Path("skills/devflow-tongban-knowledge/SKILL.md"), files)
+        self.assertIn("未配置", files[Path("agents/devflow-design.md")].decode())
         self.assertEqual(sum(p.parts[0] == "agents" for p in files), 6)
         agent = files[Path("agents/devflow-orchestrator.md")].decode()
         self.assertNotIn("__DEVFLOW_COMMAND__", agent)
         self.assertIn(installer.helper_command(self.cfg) + " root", agent)
+        self.assertIn("-X utf8", installer.helper_command(self.cfg))
+        self.assertIn(Path("scripts/devflow_state.py"), files)
         # 安装器展开路径与命令后，保留会话绑定和工具参数示例。
         self.assertIn('agent_sessions["devflow-design"].task_id', agent)
         self.assertIn("<task id=", agent)
@@ -97,12 +101,84 @@ class InstallTests(unittest.TestCase):
             self.assertNotIn("*fetch.py", header)
             self.assertNotIn("*render_review_report.py", header)
             if name == installer.PRIMARY:
-                for action in ["snapshot", "finalize"]:
+                self.assertIn("\n  edit: deny\n", header)
+                for action in ["snapshot", "finalize", "state"]:
                     self.assertIn(installer.helper_command(self.cfg) + " " + action + " *': allow", header)
             if name == "devflow-delivery":
                 self.assertIn('"git commit -m *": ask', header)
             if name == "devflow-development":
                 self.assertIn(self.work.as_posix() + '/*": deny', header)
+
+    def test_large_skill_inventory(self):
+        listing = [{"name": "example", "content": "知识" * 30000}]
+
+        def emit(*args, stdout, **kwargs):
+            stdout.write(json.dumps(listing, ensure_ascii=False).encode())
+            return Namespace(returncode=0)
+
+        with patch.object(installer.shutil, "which", return_value="opencode"), \
+                patch.object(installer.subprocess, "run", side_effect=emit):
+            self.assertEqual(json.loads(installer.cli("debug", "skill")), listing)
+
+    def test_knowledge_binding_and_update(self):
+        kb = self.base / "企业 知识库"
+        (kb / "components").mkdir(parents=True)
+        for folder in (kb, kb / "components"):
+            (folder / "INDEX.md").write_text("# 测试", encoding="utf-8")
+        self.assertIsNone(installer.select_knowledge(self.cfg, None))
+        bound = installer.select_knowledge(self.cfg, str(kb))
+        files = installer.payload(self.cfg, knowledge=bound)
+        self.assertFalse(any(p.name == "INDEX.md" for p in files))
+        for name in installer.AGENTS:
+            role = files[Path("agents") / (name + ".md")].decode()
+            header, body = role.split("\n---\n", 1)
+            enabled = name != installer.PRIMARY
+            self.assertNotIn("__DEVFLOW_KNOWLEDGE__", role)
+            self.assertEqual("devflow-tongban-knowledge: allow" in header, enabled)
+            self.assertEqual("devflow-tongban-knowledge" in body, enabled)
+            self.assertEqual(kb.as_posix() in body, enabled)
+            external = header.split("  external_directory:")[1]
+            self.assertEqual(kb.as_posix() + '/*": allow' in external, enabled)
+            if enabled:
+                self.assertIn(kb.as_posix() + '/*.md": allow', header)
+                self.assertIn(kb.as_posix() + '/.*/*": deny', external)
+            if enabled and name not in ("devflow-code-review", "devflow-delivery"):
+                edit = header.split("\n  edit:\n")[1]
+                self.assertIn(kb.as_posix() + '/*": deny', edit)
+        original = installer.payload(self.cfg)
+        installer.sync_files(self.cfg, original, lambda: None)
+        installer.sync_files(self.cfg, files, lambda: None, update=True, knowledge=bound)
+        saved = installer.select_knowledge(self.cfg, None)
+        self.assertEqual(saved, kb)
+        self.assertEqual(installer.payload(self.cfg, knowledge=saved), files)
+        self.assertIsNone(installer.select_knowledge(self.cfg, ""))
+        installer.sync_files(self.cfg, original, lambda: None, update=True)
+        self.assertIsNone(installer.select_knowledge(self.cfg, None))
+
+    def test_knowledge_boundaries(self):
+        kb = self.base / "知识库"
+        kb.mkdir()
+        (kb / "INDEX.md").write_text(" ", encoding="utf-8")
+        for invalid in ("relative", str(self.base / "*"), str(kb), str(Path.home())):
+            with self.assertRaises(ValueError):
+                installer.select_knowledge(self.cfg, invalid)
+        (kb / "INDEX.md").write_text("[政策](policy/index.md)", encoding="utf-8")
+        self.assertEqual(installer.select_knowledge(self.cfg, str(kb)), kb)
+        for conflict in (self.work, self.cfg, self.library, kb):
+            with self.assertRaisesRegex(ValueError, "重叠"):
+                installer.payload(self.cfg, projects=[kb], knowledge=conflict)
+
+    def test_knowledge_read_scope(self):
+        from fnmatch import fnmatchcase
+        kb = PureWindowsPath(r"D:\企业 知识库")
+        rules, _ = installer.knowledge_rules(kb)
+        for rel in ["INDEX.md", "policy/new/topic.md", "templates/test.md",
+                    "standards/rules.md", ".git/secret.md", ".local/test.md",
+                    "policy/.draft/test.md", "config.json"]:
+            for sep in ("/", "\\"):
+                path = (kb / rel).as_posix().replace("/", sep)
+                matches = [action for pattern, action in rules if fnmatchcase(path, pattern)]
+                self.assertEqual(matches[-1], "allow" if rel in ("INDEX.md", "policy/new/topic.md") else "deny")
 
     def test_api_library_boundaries(self):
         repo = self.base / "代码"

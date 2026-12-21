@@ -6,6 +6,7 @@ from datetime import datetime
 from html import escape
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 
@@ -88,9 +89,35 @@ TOOLS = """
            CASE WHEN json_extract(data,'$.tool')='bash'
                 THEN coalesce(json_extract(data,'$.state.metadata.exit'),
                               json_extract(data,'$.state.metadata.exitCode')) END exit_code,
+           CASE WHEN json_extract(data,'$.tool')='bash'
+                THEN state_cmd(json_extract(data,'$.state.input.command')) END state_op,
            json_extract(data,'$.state.input.offset') off, json_extract(data,'$.state.input.limit') lim
       FROM part WHERE session_id=? AND json_extract(data,'$.type')='tool'
 """
+
+STATE_CMD_RE = re.compile(
+    r"""devflow_workspace\.py["']?\s+(?:(state)\s+(init|inspect|dispatch|record|user-event|repair-log)|(root|now|finalize|snapshot|fetch|report|api-docs))\b"""
+)
+STATE_WRITE_OPS = {"state:init", "state:dispatch", "state:record", "state:user-event", "state:repair-log"}
+STATE_EXIT_LABELS = {
+    2: "状态退出码 2（校验/前提）",
+    3: "状态退出码 3（版本冲突）",
+    4: "状态退出码 4（锁冲突）",
+    5: "状态退出码 5（日志冲突）",
+    6: "状态退出码 6（旧版格式）",
+}
+
+
+def state_cmd(command):
+    # 仅返回固定枚举标签，不回传任何命令行、路径或 JSON 负载。
+    if not command:
+        return None
+    m = STATE_CMD_RE.search(str(command))
+    if not m:
+        return None
+    if m.group(1) == "state":
+        return f"state:{m.group(2)}"
+    return f"workspace:{m.group(3)}"
 
 
 def error_group(error):
@@ -119,7 +146,7 @@ def file_group(path):
     if not path:
         return "路径缺失"
     name = str(path).replace("\\", "/").rsplit("/", 1)[-1].lower()
-    if name in ("task.yaml", "flow-log.md"):
+    if name in ("task.yaml", "task.json", "flow-log.md"):
         return name
     if name.endswith((".md", ".docx", ".pdf", ".rst", ".txt", ".html")):
         return "其他文档 / HTML"
@@ -173,11 +200,13 @@ def remaining(interval, waits):
 
 def analyze(db, root):
     db.create_function("error_group", 1, error_group)
+    db.create_function("state_cmd", 1, state_cmd)
     tree = family(db, root)
     agents, tools = defaultdict(Counter), defaultdict(Counter)
     per_role, files = defaultdict(Counter), defaultdict(Counter)
     issues, slow = Counter(), []
     yaml_writes, yaml_messages, yaml_only = defaultdict(list), defaultdict(list), defaultdict(list)
+    state_tools, state_messages, state_only = defaultdict(list), defaultdict(list), defaultdict(list)
     models, own = defaultdict(set), defaultdict(list)
     dispatches, active, questions = [], [], []
     warnings = Counter()
@@ -201,19 +230,39 @@ def analyze(db, root):
             writing_yaml = group == "task.yaml" and name in ("edit", "write")
             if writing_yaml:
                 agents[role]["yaml_ok"] += t["status"] == "completed"
-            operations[mid]["yaml" if writing_yaml else "other"] += 1
+            sop = t["state_op"]
+            is_state_cli = bool(sop and sop.startswith("state:"))
+            if is_state_cli:
+                agents[role]["state_calls"] += 1
+                if sop == "state:inspect":
+                    agents[role]["state_inspect"] += 1
+                elif sop in STATE_WRITE_OPS:
+                    agents[role]["state_writes"] += 1
+                    if t["status"] == "completed" and (t["exit_code"] in (0, None)):
+                        agents[role]["state_ok"] += 1
+            if writing_yaml:
+                operations[mid]["yaml"] += 1
+            elif is_state_cli:
+                operations[mid]["state"] += 1
+            else:
+                operations[mid]["other"] += 1
             issue = t["problem"]
             if t["status"] == "completed" and isinstance(t["exit_code"], int) and t["exit_code"]:
-                issue = f'非零退出码 {t["exit_code"]}'
+                if is_state_cli and t["exit_code"] in STATE_EXIT_LABELS:
+                    issue = STATE_EXIT_LABELS[t["exit_code"]]
+                else:
+                    issue = f'非零退出码 {t["exit_code"]}'
             if issue:
-                issues[role, name, group, issue] += 1
+                issues[role, name, sop or group, issue] += 1
             interval = span(t)
             if interval:
                 ms = interval[1] - interval[0]
                 if writing_yaml:
                     yaml_writes[role].append(interval)
+                if is_state_cli:
+                    state_tools[role].append(interval)
                 if name not in ("task", "question"):
-                    slow.append((ms, interval[0], role, name, group, issue or t["status"] or "未知"))
+                    slow.append((ms, interval[0], role, name, sop or group, issue or t["status"] or "未知"))
                 if name in ("task", "question"):
                     waits[mid].append(interval)
                 if name == "question":
@@ -237,9 +286,13 @@ def analyze(db, root):
             stat["messages"] += 1
             stat["errors"] += m["failed"]
             has_yaml = operations[mid]["yaml"] > 0
-            only_yaml = has_yaml and not operations[mid]["other"]
+            only_yaml = has_yaml and not operations[mid]["other"] and not operations[mid]["state"]
+            has_state = operations[mid]["state"] > 0
+            only_state = has_state and not operations[mid]["other"] and not operations[mid]["yaml"]
             stat["yaml_messages"] += has_yaml
             stat["yaml_only"] += only_yaml
+            stat["state_messages"] += has_state
+            stat["state_only"] += only_state
             interval = span(m)
             if interval:
                 active.append(interval)
@@ -249,6 +302,10 @@ def analyze(db, root):
                     yaml_messages[role].extend(segments)
                 if only_yaml:
                     yaml_only[role].extend(segments)
+                if has_state:
+                    state_messages[role].extend(segments)
+                if only_state:
+                    state_only[role].extend(segments)
             else:
                 warnings["AI 消息缺少有效起止时间，未计时"] += 1
             for key in ("input", "output", "reasoning", "cached", "written"):
@@ -267,7 +324,8 @@ def analyze(db, root):
     for role, stat in agents.items():
         stat["own"] = duration(own[role])
         for key, spans in (("yaml_tool_ms", yaml_writes), ("yaml_message_ms", yaml_messages),
-                           ("yaml_only_ms", yaml_only)):
+                           ("yaml_only_ms", yaml_only), ("state_tool_ms", state_tools),
+                           ("state_message_ms", state_messages), ("state_only_ms", state_only)):
             if spans[role]:
                 stat[key] = duration(spans[role])
     calls, seen = [], set()
@@ -325,6 +383,15 @@ def diagnostics(result, roles):
                                elapsed(s.get("yaml_only_ms"))))
     state = table("角色 读 写入尝试 成功 写工具占用 相关消息 相关时长 仅写消息 仅写相关时长",
                   state_rows) if state_rows else "<p>未观察到直接操作 task.yaml 的记录。</p>"
+    cli_rows = []
+    for role, s in roles:
+        if s["state_calls"]:
+            cli_rows.append((role, s["state_calls"], s["state_inspect"], s["state_writes"],
+                             s["state_ok"], elapsed(s.get("state_tool_ms")), s["state_messages"],
+                             elapsed(s.get("state_message_ms")), s["state_only"],
+                             elapsed(s.get("state_only_ms"))))
+    cli_state = table("角色 总调用 只读查询 写转移尝试 写成功 工具占用 相关消息 相关时长 仅状态消息 仅状态时长",
+                      cli_rows) if cli_rows else "<p>未观察到 state 状态脚本调用记录。</p>"
     files = table("角色 文件类别 read edit write 失败 累计占用", (
         (role, group, s["read"], s["edit"], s["write"], s["errors"], elapsed(s.get("ms")))
         for (role, group), s in sorted(result["files"].items())))
@@ -343,6 +410,8 @@ def diagnostics(result, roles):
 <h2>task.yaml · 时间花在写入，还是发起写入的消息？</h2>{state}
 <p>写入尝试含 edit、write，成功只看工具完成状态。写工具占用按角色合并重叠区间，可能含授权等待，不等于磁盘耗时。
 相关消息指调用过这些写工具的 AI 消息；仅写消息是其中没有其他工具的子集。相关时长沿用角色自身口径，包含生成、网络和工具等待，不代表可节省的时间。三列时长不能相加。</p>
+<h2>状态脚本调用 · 确定性状态机指标</h2>{cli_state}
+<p>仅按固定脚本名与 state 子命令枚举归类，不输出任何原始命令、路径或 JSON 内容。只读查询为 state inspect；写转移含 init/dispatch/record/user-event/repair-log，以退出码 0 计成功。</p>
 <h2>文件操作分布</h2>{files}
 <p>按文件名或扩展名归类，包含失败尝试。task.yaml 和 flow-log.md 仅按同名识别。只统计直接 read / edit / write，不猜测命令、补丁或外部脚本内部的读写。</p>
 <h2>异常与退出码</h2>{errors}

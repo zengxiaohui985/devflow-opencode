@@ -210,7 +210,8 @@ def run(operation, library, task, request):
     require(configured.is_absolute() and configured.resolve() == library and
             not library.is_relative_to(task.parent) and not task.parent.is_relative_to(library),
             "接口库须与 DEVFLOW_API_DOCS 一致且独立于需求工作区")
-    require(guard(task / "task.yaml").is_file() and not task.name.startswith(".pending-"),
+    require((guard(task / "task.json").is_file() or guard(task / "task.yaml").is_file())
+            and not task.name.startswith(".pending-"),
             "需要已定名的任务目录")
     require(operation in ("inspect", "merge"), "未知动作")
     items = request["interfaces"]

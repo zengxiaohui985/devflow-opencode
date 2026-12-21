@@ -24,6 +24,10 @@
 | 变更只在评论图片中 | 读图后按实际内容判断；读不到时单独报告，不能当作没有变更 |
 | 外部接口业务只取一个字段，但附件含公共字段和嵌套数组 | 业务步骤引用 4.x；契约保留全部已知字段、类型及条件必填规则 |
 
+## 企业知识检索
+
+[devflow-tongban-knowledge](skills/devflow-tongban-knowledge/SKILL.md) 从独立知识库的总索引按问题跨类检索，按任务范围逐项核实。只有涉及 SDK 时再读[组件核验规则](skills/devflow-tongban-knowledge/references/component-verification.md)。新增分类不需要修改角色或 Skill。绑定方式见[使用手册](../docs/02-使用手册.md)。
+
 ## 代码与 SQL 评审报告
 
 [devflow-tongban-code-review-report](skills/devflow-tongban-code-review-report/SKILL.md) 将已完成的评审结果渲染为本地 HTML。代码仍按[代码报告格式](skills/devflow-tongban-code-review-report/references/report-data-schema.md)逐仓库生成；独立 SQL 按 [SQL 报告格式](skills/devflow-tongban-code-review-report/references/sql-report-data-schema.md)传入 `report_type: sql`，本轮所有文件合成一份逐句报告，不需要仓库或分支。两种输入共用命令，可通过标准输入直接生成，无需中间文件。

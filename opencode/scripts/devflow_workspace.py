@@ -66,7 +66,7 @@ def workspace(path):
     check(root.is_absolute() and root.is_dir(), "必须指定已有工作区绝对路径")
     root = root.resolve(strict=True)
     check(root.parent == configured_root(), "任务不在当前 DEVFLOW_WORKSPACE 的直接子目录中")
-    check(plain(root / "task.yaml").is_file(), "缺少任务状态")
+    check(plain(root / "task.json").is_file() or plain(root / "task.yaml").is_file(), "缺少任务状态")
     return root
 
 
@@ -74,7 +74,7 @@ def finalize(path, task_id, title):
     root = workspace(path)
     check(re.fullmatch(r"[0-9]+|local-[0-9]{8}-[0-9]{6}", task_id), "任务标识无效")
     check(root.name == f".pending-{task_id}", "只能给对应的临时工作区定名")
-    check({p.name for p in root.iterdir()} <= {"task.yaml", "logs", "01-requirement", ".DS_Store"},
+    check({p.name for p in root.iterdir()} <= {"task.json", "task.yaml", "logs", "01-requirement", ".DS_Store"},
           "含其他阶段或未知内容，停止定名")
     for item in root.rglob("*"):
         plain(item)
@@ -136,7 +136,44 @@ def run_tool(args):
     return subprocess.run(cmd, cwd=root).returncode
 
 
+def run_state(args):
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import devflow_state as st
+
+    try:
+        if args.state_action == "init":
+            result = st.cmd_init(configured_root, plain)
+        elif args.state_action == "inspect":
+            result = st.cmd_inspect(args.workspace, configured_root, plain)
+        elif args.state_action == "dispatch":
+            result = st.cmd_dispatch(args.workspace, configured_root, plain)
+        elif args.state_action == "record":
+            result = st.cmd_record(args.workspace, configured_root, plain)
+        elif args.state_action == "user-event":
+            result = st.cmd_user_event(args.workspace, configured_root, plain)
+        elif args.state_action == "repair-log":
+            result = st.cmd_repair_log(args.workspace, configured_root, plain)
+        else:
+            raise st.StateError(f"未知状态子命令：{args.state_action}")
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except st.StateError as error:
+        err = {"ok": False, "error_code": error.error_code, "message": str(error)}
+        if error.details:
+            err["details"] = error.details
+        print(json.dumps(err, ensure_ascii=False), file=sys.stderr)
+        return error.code
+    except (OSError, ValueError, KeyError) as error:
+        err = {"ok": False, "error_code": "VALIDATION_ERROR", "message": str(error)}
+        print(json.dumps(err, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+
 def main():
+    if hasattr(sys.stdin, "reconfigure"):
+        sys.stdin.reconfigure(encoding="utf-8")
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser()
@@ -157,8 +194,15 @@ def main():
     api = commands.add_parser("api-docs")
     api.add_argument("operation", choices=["inspect", "merge"])
     api.add_argument("workspace")
+    state_cmd = commands.add_parser("state")
+    state_sub = state_cmd.add_subparsers(dest="state_action", required=True)
+    state_sub.add_parser("init")
+    for sub in ("inspect", "dispatch", "record", "user-event", "repair-log"):
+        state_sub.add_parser(sub).add_argument("workspace")
     args = parser.parse_args()
     try:
+        if args.action == "state":
+            sys.exit(run_state(args))
         if args.action in ("fetch", "report", "api-docs"):
             sys.exit(run_tool(args))
         if args.action == "root":

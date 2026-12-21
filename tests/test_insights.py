@@ -148,6 +148,37 @@ class InsightsTest(unittest.TestCase):
         self.assertNotIn("私有", report)
         self.assertNotIn("UserService", report)
 
+    def test_state_cli_metrics_and_privacy(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            for mid, start in [("s1", 8000), ("s2", 9000)]:
+                data = dict(role="assistant", time=dict(created=start, completed=start + 1000))
+                db.execute("INSERT INTO message VALUES (?, 'root', ?)", (mid, json.dumps(data)))
+
+            def add_bash(mid, start, end, cmd, code=0):
+                state = dict(status="completed", time=dict(start=start, end=end),
+                             input=dict(command=cmd), metadata=dict(exit=code), output="机密输出")
+                payload = dict(type="tool", tool="bash", state=state)
+                db.execute("INSERT INTO part VALUES (?, 'root', ?)", (mid, json.dumps(payload)))
+
+            add_bash("s1", 8100, 8250, 'python3 -I -B -X utf8 "/cfg/scripts/devflow_workspace.py" state inspect "/secret/72474"', 0)
+            add_bash("s2", 9100, 9300, 'python3 -I -B -X utf8 "/cfg/scripts/devflow_workspace.py" state dispatch "/secret/72474" <<\'EOF\'\n{"secret":"abc"}\nEOF', 0)
+            add_bash("s2", 9300, 9400, 'python3 -I -B -X utf8 "/cfg/scripts/devflow_workspace.py" state record "/secret/72474"', 3)
+            db.commit()
+        with closing(insights.connect(self.path)) as db:
+            data = insights.analyze(db, "root")
+        stat = data["agents"]["devflow-orchestrator"]
+        self.assertEqual(stat["state_calls"], 3)
+        self.assertEqual(stat["state_inspect"], 1)
+        self.assertEqual(stat["state_writes"], 2)
+        self.assertEqual(stat["state_ok"], 1)
+        self.assertEqual(stat["state_messages"], 2)
+        self.assertEqual(stat["state_only"], 2)
+        report = insights.render(data)
+        self.assertIn("状态脚本调用", report)
+        self.assertIn("状态退出码 3（版本冲突）", report)
+        self.assertNotIn("/secret/72474", report)
+        self.assertNotIn("机密输出", report)
+
     def test_unavailable(self):
         self.assertNotEqual(self.run_cli("--session", "missing").returncode, 0)
         self.path = self.directory / "不存在.db"

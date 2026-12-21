@@ -1,4 +1,4 @@
-"""DevFlow 用户级安装。仅写入六个角色、七个 Skill 和工作区脚本。"""
+"""DevFlow 用户级安装。知识库独立维护，安装器只记录路径。"""
 import argparse
 from hashlib import sha256
 import json
@@ -19,7 +19,7 @@ AGENTS = {PRIMARY, "devflow-requirement", "devflow-design", "devflow-development
           "devflow-code-review", "devflow-delivery"}
 SKILLS = {"devflow-tongban-" + suffix for suffix in (
     "api-docs", "code-review-report", "database-standards", "java-standards",
-    "requirement-parsing", "security-standards", "zentao-fetch")}
+    "knowledge", "requirement-parsing", "security-standards", "zentao-fetch")}
 ENV = "DEVFLOW_WORKSPACE"
 PROJECTS = "DEVFLOW_PROJECTS"
 CODE_ROLES = {"devflow-design", "devflow-development", "devflow-code-review", "devflow-delivery"}
@@ -82,7 +82,44 @@ def path_patterns(path):
     return sorted(values)
 
 
-def render_agent(name, template, cfg, root, projects, locations, library):
+def select_knowledge(cfg, requested):
+    if requested is None:
+        record = plain(cfg / "devflow-managed.json")
+        requested = json.loads(record.read_text(encoding="utf-8")).get("knowledge", "") if record.exists() else ""
+    check(isinstance(requested, str), "知识库路径记录异常")
+    if not requested:
+        return None
+    path = safe_path(Path(requested))
+    check(path.is_absolute() and plain(path).is_dir(), f"知识库须为已存在的绝对目录：{path}")
+    path = safe_path(path.resolve(strict=True))
+    check(not Path.home().resolve().is_relative_to(path) and path != path.parent,
+          "不能将盘符根目录、主目录或其上级作为知识库")
+    index = plain(path / "INDEX.md")
+    check(index.is_file() and index.read_text(encoding="utf-8").strip(), f"知识库索引缺失或为空：{index}")
+    return path
+
+
+def knowledge_rules(path):
+    # external_directory 匹配文件所在目录；read 单独收窄到知识页。后匹配的规则优先。
+    reads, excluded = [], []
+    for pattern in path_patterns(path):
+        base, sep = pattern[:-1], pattern[-2]
+        reads.extend([(pattern, "deny"), (pattern + ".md", "allow")])
+        for part in (".*", "*" + sep + ".*", "templates", "standards"):
+            for suffix in ("", sep + "*"):
+                excluded.append((base + part + suffix, "deny"))
+    return reads + excluded, excluded
+
+
+def append_permissions(header, tool, entries):
+    lines = "".join(f"    {json.dumps(p, ensure_ascii=False)}: {action}\n" for p, action in entries)
+    header, count = re.subn(rf"\n  {tool}:\n(?:    [^\n]+\n)+",
+                            lambda m: m[0] + lines, header)
+    check(count == 1, f"缺少可限制的 {tool} 权限模板")
+    return header
+
+
+def render_agent(name, template, cfg, root, projects, locations, library, knowledge=None):
     header, body = template.split("\n---\n", 1)
     folders = [root]
     if name in CODE_ROLES:
@@ -90,6 +127,15 @@ def render_agent(name, template, cfg, root, projects, locations, library):
     if name == "devflow-delivery":
         folders.append(library)
     skills = re.findall(r"^    (devflow-tongban-[a-z-]+): allow$", header, re.M)
+    uses_kb = "devflow-tongban-knowledge" in skills
+    check(uses_kb == ("__DEVFLOW_KNOWLEDGE__" in body), f"{name} 知识库权限与入口不一致")
+    exclusions = []
+    if uses_kb:
+        body = body.replace("__DEVFLOW_KNOWLEDGE__", knowledge.as_posix() if knowledge else "未配置")
+        if knowledge:
+            folders.append(knowledge)
+            reads, exclusions = knowledge_rules(knowledge)
+            header = append_permissions(header, "read", reads)
     folders.extend(locations[key] for key in skills)
     if "__DEVFLOW_COMMAND__" in template:
         folders.append(cfg / "scripts")
@@ -97,30 +143,37 @@ def render_agent(name, template, cfg, root, projects, locations, library):
     for path in dict.fromkeys(folders):
         rules.extend(f"    {json.dumps(pattern, ensure_ascii=False)}: allow"
                      for pattern in path_patterns(path))
+    rules.extend(f"    {json.dumps(pattern, ensure_ascii=False)}: deny" for pattern, _ in exclusions)
     check(header.count("  external_directory: ask") == 1, f"{name} 缺少外部目录权限模板")
     header = header.replace("  external_directory: ask", "\n".join(rules))
+    protected = []
     if name == "devflow-development":
-        # 开发角色有代码写权限；不能借跨目录许可改工作区或已安装的规则。
+        protected.extend([root, cfg, library, *(locations[k] for k in skills)])
+    if knowledge and uses_kb and "\n  edit: deny" not in header:
+        protected.append(knowledge)
+    if protected:
         denied = set()
-        for folder in [root, cfg, library, *(locations[k] for k in skills)]:
+        for folder in protected:
             for pattern in path_patterns(folder):
                 sep = pattern[-2]
                 denied.add(pattern)
                 for prefix in (".." + sep, ".." + sep + "*" + sep):
                     denied.add(prefix + folder.name + sep + "*")
-        denied = "".join(f"\n    {json.dumps(p, ensure_ascii=False)}: deny" for p in sorted(denied))
-        header = header.replace("\n  bash:", denied + "\n  bash:")
+        header = append_permissions(header, "edit", [(p, "deny") for p in sorted(denied)])
     return (header + "\n---\n" + body).replace("__DEVFLOW_COMMAND__", helper_command(cfg)).encode()
 
 
 def cli(*args):
     exe = shutil.which("opencode")
     check(exe, "找不到 opencode，请先安装并加入 PATH")
-    result = subprocess.run([exe, "--pure", *args], capture_output=True,
-                            encoding="utf-8", errors="replace", timeout=45,
-                            env={**os.environ, "NO_COLOR": "1"})
-    check(result.returncode == 0, f"OpenCode 检查失败，请单独运行 opencode {' '.join(args)}")
-    return result.stdout
+    # 部分 OpenCode 构建向管道输出较长的 debug skill JSON 时会在 64 KiB 截断。
+    # 用进程私有临时文件接收完整输出，不把其他 Skill 的正文写入安装日志。
+    with tempfile.TemporaryFile() as output:
+        result = subprocess.run([exe, "--pure", *args], stdout=output, stderr=subprocess.PIPE,
+                                timeout=45, env={**os.environ, "NO_COLOR": "1"})
+        check(result.returncode == 0, f"OpenCode 检查失败，请单独运行 opencode {' '.join(args)}")
+        output.seek(0)
+        return output.read().decode("utf-8", errors="replace")
 
 
 def config_dir():
@@ -137,7 +190,7 @@ def helper_command(cfg):
         launcher = "py -3" if shutil.which("py") else "python"
     script = (cfg / "scripts/devflow_workspace.py").as_posix()
     check(not any(c in script for c in "'\"$`%!*?\r\n"), "配置路径包含不支持的 shell 或权限模式字符")
-    return f'{launcher} -I -B "{script}"'
+    return f'{launcher} -I -B -X utf8 "{script}"'
 
 
 def check_package():
@@ -152,20 +205,24 @@ def check_package():
               f"安装包校验失败，请在新目录完整解压：{name}")
 
 
-def payload(cfg, root=None, projects=(), locations=None):
+def payload(cfg, root=None, projects=(), locations=None, knowledge=None):
     root = root or configured_root()
     library = safe_path(api_library())
     for protected in (root, cfg, KIT, *projects):
         check(not library.is_relative_to(protected) and not protected.is_relative_to(library),
               f"接口库不能与工作区、配置、安装包或可信工程重叠：{protected}")
     locations = locations or {name: cfg / "skills" / name for name in SKILLS}
+    if knowledge:
+        for protected in (root, cfg, KIT, library, *projects, *locations.values()):
+            check(not knowledge.is_relative_to(protected) and not protected.is_relative_to(knowledge),
+                  f"独立知识库与其他受管目录重叠：{protected}")
     files = {}
     for name in AGENTS:
         rel = Path("agents") / (name + ".md")
         template = (KIT / "opencode" / rel).read_text(encoding="utf-8")
-        files[rel] = render_agent(name, template, cfg, root, projects, locations, library)
-    rel = Path("scripts/devflow_workspace.py")
-    files[rel] = (KIT / "opencode" / rel).read_bytes()
+        files[rel] = render_agent(name, template, cfg, root, projects, locations, library, knowledge)
+    for script_rel in (Path("scripts/devflow_workspace.py"), Path("scripts/devflow_state.py")):
+        files[script_rel] = (KIT / "opencode" / script_rel).read_bytes()
     source = KIT / "devflow-skills"
     for name in SKILLS:
         folder = source / "skills" / name
@@ -174,7 +231,8 @@ def payload(cfg, root=None, projects=(), locations=None):
             plain(p)
             if p.is_file() and p.suffix in {".md", ".py", ".html"}:
                 files[p.relative_to(source)] = p.read_bytes()
-    for suffix in ("api-docs/references/接口文档模板.md", "api-docs/scripts/merge_api_docs.py",
+    for suffix in ("knowledge/references/component-verification.md",
+                   "api-docs/references/接口文档模板.md", "api-docs/scripts/merge_api_docs.py",
                    "code-review-report/assets/sql-review-report-template.html",
                    "zentao-fetch/scripts/fetch.py"):
         check(Path("skills/devflow-tongban-" + suffix) in files, f"安装包不完整：{suffix}")
@@ -226,7 +284,7 @@ def write_atomic(path, data):
         tmp.unlink(missing_ok=True)
 
 
-def sync_files(cfg, files, verify_install, *, update=False, projects=()):
+def sync_files(cfg, files, verify_install, *, update=False, projects=(), knowledge=None):
     manifest = plain(cfg / "devflow-managed.json")
     info = {}
     previous = {}
@@ -259,10 +317,10 @@ def sync_files(cfg, files, verify_install, *, update=False, projects=()):
                     f.write(files[rel])
         check(not validate_files(cfg, files), "安装文件回读失败")
         verify_install()
-        saved = [str(p) for p in projects]
-        if hashes != previous or not manifest.exists() or info.get("projects") != saved:
-            write_atomic(manifest, json.dumps({"format": 1, "files": hashes, "projects": saved},
-                                              ensure_ascii=False, indent=2).encode())
+        saved = {"format": 1, "files": hashes, "projects": [str(p) for p in projects],
+                 "knowledge": str(knowledge) if knowledge else ""}
+        if info != saved:
+            write_atomic(manifest, json.dumps(saved, ensure_ascii=False, indent=2).encode())
     except BaseException:
         for dest, data in backups.items():
             if dest.read_bytes() == files[dest.relative_to(cfg)]:
@@ -369,6 +427,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", help="任务成果根目录的绝对路径")
     parser.add_argument("--api-docs", help="指定或更换本地接口文档库的绝对路径，不搬迁旧文件")
+    parser.add_argument("--knowledge", help="可选的独立知识库绝对目录；传空字符串解除绑定")
     parser.add_argument("--projects", help="可信代码根目录列表，Windows 用分号，macOS 用冒号")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="仅核对当前已安装版本和环境")
@@ -387,6 +446,9 @@ def main():
     cfg = config_dir()
     check(not args.check or args.projects is None, "--check 不接受 --projects")
     projects = select_projects(cfg, root, args.projects, args.check)
+    check(not args.check or args.knowledge is None, "--check 不接受 --knowledge")
+    knowledge = select_knowledge(cfg, args.knowledge)
+    print(f"企业知识库（只读）：{knowledge or '未配置'}")
     project_value = os.pathsep.join(map(str, projects))
     check(not root.is_relative_to(cfg) and not cfg.is_relative_to(root),
           "配置目录和需求工作区不能重叠")
@@ -402,10 +464,10 @@ def main():
     print(f"OpenCode：{cfg}\n工作区：{root}")
     print("可信代码根目录：" + (project_value or "无，其他仓库按需授权"))
     locations = {name: cfg / "skills" / name for name in SKILLS}
-    files = payload(cfg, root, projects)
+    files = payload(cfg, root, projects, knowledge=knowledge)
     reused = check_skills(cfg, files, False, locations)
     if reused:
-        files = payload(cfg, root, projects, locations)
+        files = payload(cfg, root, projects, locations, knowledge)
         print(f"复用已有技能中心的 {len(reused)} 个一致文件。请保留该目录。")
         files = {p: b for p, b in files.items() if p not in reused}
     if args.check:
@@ -419,7 +481,8 @@ def main():
                   f"已有不同的用户变量 {ENV}={old}。如需迁移请先核对原任务和路径。")
         root.mkdir(parents=True, exist_ok=True)
         os.environ[ENV] = str(root)
-        sync_files(cfg, files, lambda: verify(cfg, root), update=args.update, projects=projects)
+        sync_files(cfg, files, lambda: verify(cfg, root), update=args.update, projects=projects,
+                   knowledge=knowledge)
         if os.name == "nt" and windows_value(API_ENV) != str(library):
             persist_windows(library, API_ENV)
             print(f"已更新 {API_ENV}，请完全退出终端、IDE 和 OpenCode 后重新打开。")
@@ -436,7 +499,7 @@ def main():
             print(f"export {ENV}={shlex.quote(str(root))}")
             print(f"export {API_ENV}={shlex.quote(str(library))}")
             print(f"export {PROJECTS}={shlex.quote(project_value)}")
-    print("检查通过：1 个总指挥、5 个子角色、7 个 Skill、工作区脚本。")
+    print(f"检查通过：1 个总指挥、5 个子角色、{len(SKILLS)} 个 Skill、工作区脚本。")
 
 
 if __name__ == "__main__":

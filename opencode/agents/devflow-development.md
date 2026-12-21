@@ -11,6 +11,7 @@ permission:
   grep: allow
   skill:
     "*": deny
+    devflow-tongban-knowledge: allow
     devflow-tongban-java-standards: allow
     devflow-tongban-security-standards: allow
   edit:
@@ -27,6 +28,8 @@ permission:
     "*/01-requirement/*": deny
     "02-design/*": deny
     "*/02-design/*": deny
+    "task.json": deny
+    "*/task.json": deny
     "task.yaml": deny
     "*/task.yaml": deny
     "logs/flow-log.md": deny
@@ -130,6 +133,8 @@ MUST 使用设计指定的完整名称。需求用 `story_<编号或日期>_<需
 4. 复查当前分支、工作区和同步结果。新建分支核对起点，检出或同步核对远程同名分支。检查不通过不得写代码。
 
 ## 5. 用当前代码核对设计
+
+在目标分支核对设计、开始实现前，MUST 用 skill 工具加载 `devflow-tongban-knowledge`。企业知识库根目录（只读）：`__DEVFLOW_KNOWLEDGE__`。从已确认设计中的关键依据和本轮变化出发，分仓库核对实际能力与失败语义。无需重复调查已证实且无变化的事项；若实际契约要求改变设计，返回 design_revision_required，不能凭经验加兜底。
 
 - 切换或同步后再核对模块、文件、类、签名、字段、异常体系、接口契约、公共组件和数据库映射。识别设计时基线与当前远程代码的变化。
 - 能用代码证实的路径、名称、包结构或等价组件差异，若不改变行为、接口和设计约束，MAY 按真实位置实现，返回差异、依据和处理结果。
