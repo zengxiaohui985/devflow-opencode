@@ -99,6 +99,8 @@ STATE_CMD_RE = re.compile(
     r"""devflow_workspace\.py["']?\s+(?:(state)\s+(init|inspect|dispatch|record|user-event|repair-log)|(root|now|finalize|snapshot|fetch|report|api-docs))\b"""
 )
 STATE_WRITE_OPS = {"state:init", "state:dispatch", "state:record", "state:user-event", "state:repair-log"}
+STATE_TOOLS = {op.replace("state:", "devflow_state_").replace("-", "_"): op
+               for op in STATE_WRITE_OPS | {"state:inspect"}}
 STATE_EXIT_LABELS = {
     2: "状态退出码 2（校验/前提）",
     3: "状态退出码 3（版本冲突）",
@@ -230,7 +232,7 @@ def analyze(db, root):
             writing_yaml = group == "task.yaml" and name in ("edit", "write")
             if writing_yaml:
                 agents[role]["yaml_ok"] += t["status"] == "completed"
-            sop = t["state_op"]
+            sop = STATE_TOOLS.get(name, t["state_op"])
             is_state_cli = bool(sop and sop.startswith("state:"))
             if is_state_cli:
                 agents[role]["state_calls"] += 1
@@ -411,7 +413,7 @@ def diagnostics(result, roles):
 <p>写入尝试含 edit、write，成功只看工具完成状态。写工具占用按角色合并重叠区间，可能含授权等待，不等于磁盘耗时。
 相关消息指调用过这些写工具的 AI 消息；仅写消息是其中没有其他工具的子集。相关时长沿用角色自身口径，包含生成、网络和工具等待，不代表可节省的时间。三列时长不能相加。</p>
 <h2>状态脚本调用 · 确定性状态机指标</h2>{cli_state}
-<p>仅按固定脚本名与 state 子命令枚举归类，不输出任何原始命令、路径或 JSON 内容。只读查询为 state inspect；写转移含 init/dispatch/record/user-event/repair-log，以退出码 0 计成功。</p>
+<p>按结构化工具名或旧版 state 子命令枚举归类，不输出原始命令、路径或 JSON 内容。只读查询为 inspect；写转移含 init/dispatch/record/user-event/repair-log，按工具完成状态和可用退出码统计。</p>
 <h2>文件操作分布</h2>{files}
 <p>按文件名或扩展名归类，包含失败尝试。task.yaml 和 flow-log.md 仅按同名识别。只统计直接 read / edit / write，不猜测命令、补丁或外部脚本内部的读写。</p>
 <h2>异常与退出码</h2>{errors}

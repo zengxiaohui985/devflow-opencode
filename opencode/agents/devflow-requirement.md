@@ -16,9 +16,8 @@ permission:
     "*": deny
     "01-requirement/需求说明文档.md": allow
     "*/01-requirement/需求说明文档.md": allow
-  bash:
-    "*": deny
-    '__DEVFLOW_COMMAND__ fetch * --story-id *': allow
+  bash: deny
+  devflow_fetch: allow
   external_directory: ask
   task: deny
   question: deny
@@ -37,7 +36,7 @@ permission:
 
 ## 输入路由
 
-1. 禅道需求编号或地址：MUST 先用 skill 工具加载 `devflow-tongban-zentao-fetch`。使用总指挥核实的真实禅道编号（链接也需提取唯一编号），仅用安装时绑定的命令 `__DEVFLOW_COMMAND__ fetch "<任务工作区绝对路径>" --story-id <编号>`。传任务根目录（含 task.json），不传 01-requirement 子目录。工具校验并调用该 Skill 的 fetch.py，附件目录固定为本任务 01-requirement。编号无法唯一确定则停止。禁止运行其他命令。请求前核对输入编号与任务标识，编号不一致时停止。返回后再次核对需求编号。成功后保留附件和图片，把当前正文、验收标准、全部非空评论及图文对应关系一并用于解析。获取失败立即报告，不自动重试或换接口。
+1. 禅道需求编号或地址：MUST 先用 skill 工具加载 `devflow-tongban-zentao-fetch`。使用总指挥核实的真实禅道编号（链接也需提取唯一编号），仅调用 `devflow_fetch`，传 `workspace` 和数字字符串 `story_id`。传任务根目录（含 task.json），不传 01-requirement 子目录。工具校验并调用该 Skill 的 fetch.py，附件目录固定为本任务 01-requirement。编号无法唯一确定则停止。禁止运行其他命令。请求前核对输入编号与任务标识，编号不一致时停止。返回后再次核对需求编号。成功后保留附件和图片，把当前正文、验收标准、全部非空评论及图文对应关系一并用于解析。获取失败立即报告，不自动重试或换接口。
 2. Markdown 或自然语言：MUST 直接使用原文和关联附件。不得因正文出现禅道编号就发起请求。
 3. 修订：MUST 先读当前文档和最新明确反馈，保留未受影响的内容。除非明确要求刷新禅道，否则不重复下载。新任务遇到同名文档且未明确修订时不得覆盖。
 

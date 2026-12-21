@@ -450,9 +450,8 @@ def cmd_init(configured_root_fn, plain_fn):
         ensure(not conflicts, f"工作区已存在同标识目录，禁止新建覆盖：{conflicts}")
         task_dir = plain_fn(ws_root / folder_name)
         ensure(not task_dir.exists(), f"目标目录已存在：{task_dir}")
-        task_dir.mkdir(parents=False, exist_ok=False)
-        (task_dir / "logs").mkdir(exist_ok=True)
         init_disp = payload.get("initial_dispatch")
+        ensure(init_disp is None or isinstance(init_disp, dict), "initial_dispatch 必须是对象")
         in_flight = None
         stage = "INITIALIZED"
         active_agent = None
@@ -515,6 +514,8 @@ def cmd_init(configured_root_fn, plain_fn):
             "created_at": ts,
             "updated_at": ts,
         }
+        task_dir.mkdir(parents=False, exist_ok=False)
+        (task_dir / "logs").mkdir(exist_ok=True)
         atomic_write_json(task_dir / STATE_FILE, state)
         append_log_line(task_dir, line, plain_fn)
     return {
@@ -790,9 +791,17 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
         ensure(str(result.get("requirement_id") or "") == state["requirement_id"],
                f"返回 requirement_id 不匹配：{result.get('requirement_id')} != {state['requirement_id']}")
 
+        rstatus = result.get("status")
+        ensure(isinstance(rstatus, str) and rstatus.strip(), "缺少角色返回的 status，禁止试写")
+        if agent == "devflow-requirement":
+            ensure(rstatus in ("completed", "blocked", "failed", "stopped"), "无效的需求提取状态")
+            if rstatus == "completed":
+                for key in ("attachments", "open_questions", "read_limits"):
+                    ensure(isinstance(result.get(key), list), f"需求提取结果缺失或 {key} 不是数组")
+                ensure(not result.get("requirement_title") or isinstance(result["requirement_title"], str),
+                       "需求标题必须是字符串或 null")
         stage_from = state["current_stage"]
         session_action = _update_session(state, agent, payload.get("outer_task_id"))
-        rstatus = result.get("status")
         finalized = False
         extra = {}
         next_action = ""

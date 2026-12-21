@@ -37,7 +37,7 @@ permission:
     "git diff *--output*": deny
     "git diff *--ext-diff*": deny
     "git diff *--textconv*": deny
-    '__DEVFLOW_COMMAND__ report *': allow
+  devflow_report: allow
 ---
 
 # 代码评审
@@ -109,7 +109,7 @@ MUST 用 skill 工具按下列条件加载新版 Skill，读取其入口和所�
 ## 6. 生成、核验报告
 
 - 通过 skill 工具加载 `devflow-tongban-code-review-report`，按对应数据格式传入已经完成的结果。每个实际变更仓库一份代码 HTML；独立 SQL 用 `report_type: sql`，本轮全部有效文件汇总为一份独立 HTML，不传仓库、分支。无 SQL 时不出 SQL 报告。只重做本轮需要初评、复评或补生成的报告。
-- 仅允许将报告写入总指挥指定的当前需求工作区 `03-review/`。禁止写入仓库或其他需求目录。仅使用安装时绑定的命令 `__DEVFLOW_COMMAND__ report "<任务工作区绝对路径>"`，传任务根目录（含 task.json），不传 03-review 子目录。工具校验并调用报告 Skill 的 render_review_report.py，输出固定为本任务 03-review。通过标准输入原样传 UTF-8 JSON，不让 shell 展开内容。只运行已加载 Skill 的这个脚本，不运行仓库内同名脚本。路径或命令无法安全传入时暂停，禁止直接手写 HTML。
+- 仅允许将报告写入总指挥指定的当前需求工作区 `03-review/`。禁止写入仓库或其他需求目录。仅调用 `devflow_report`，参数为 `workspace` 和原始评审数据对象 `payload`，传任务根目录（含 task.json），不传 03-review 子目录。工具校验并调用报告 Skill 的 render_review_report.py，输出固定为本任务 03-review。不通过 Shell、JSON 字符串或临时文件转交。工具不可用或结果不明时暂停，禁止直接手写 HTML。
 - 严格使用报告 Skill 的文件名与时间格式。成功须同时满足：脚本退出码为 0、返回唯一的目标目录内绝对路径、回读内容完整，需求标识、时间、对象、统计、位置、明细和结论一致。SQL 另核对文件和语句覆盖及待确认单列。重名不覆盖、不伪造时间。失败时报告具体环节和未完成对象，保留已成功报告；生成报告成功不等于评审通过。
 
 ## 7. 返工、复评与返回

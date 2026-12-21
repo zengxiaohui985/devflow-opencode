@@ -126,7 +126,7 @@ class ApiDelivery(unittest.TestCase):
         self.assertEqual(doc.count("#### 基础信息"), 3)
         self.assertEqual(doc.count("## 变更历史"), 1)
         self.assertNotIn(str(self.base), doc)
-        self.assertIn("api-docs merge *': allow", self.delivery)
+        self.assertIn("devflow_api_merge: allow", self.delivery)
         self.assertIn("edit: deny", self.delivery)
 
     def test_delta_snapshot_and_retry(self):

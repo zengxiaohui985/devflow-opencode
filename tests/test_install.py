@@ -42,8 +42,9 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(sum(p.parts[0] == "agents" for p in files), 6)
         agent = files[Path("agents/devflow-orchestrator.md")].decode()
         self.assertNotIn("__DEVFLOW_COMMAND__", agent)
-        self.assertIn(installer.helper_command(self.cfg) + " root", agent)
-        self.assertIn("-X utf8", installer.helper_command(self.cfg))
+        tool = files[Path("tools/devflow.ts")].decode()
+        self.assertIn(json.dumps(sys.executable), tool)
+        self.assertNotIn("__DEVFLOW_PYTHON__", tool)
         self.assertIn(Path("scripts/devflow_state.py"), files)
         # 安装器展开路径与命令后，保留会话绑定和工具参数示例。
         self.assertIn('agent_sessions["devflow-design"].task_id', agent)
@@ -102,8 +103,16 @@ class InstallTests(unittest.TestCase):
             self.assertNotIn("*render_review_report.py", header)
             if name == installer.PRIMARY:
                 self.assertIn("\n  edit: deny\n", header)
-                for action in ["snapshot", "finalize", "state"]:
-                    self.assertIn(installer.helper_command(self.cfg) + " " + action + " *': allow", header)
+                self.assertIn("  bash: deny", header)
+            allowed = {
+                installer.PRIMARY: {"root", "state_init", "state_inspect", "state_dispatch",
+                                    "state_record", "state_user_event", "state_repair_log"},
+                "devflow-requirement": {"fetch"}, "devflow-code-review": {"report"},
+                "devflow-delivery": {"api_inspect", "api_merge"},
+            }
+            self.assertEqual({line.strip().split(":")[0][8:] for line in header.splitlines()
+                              if line.startswith("  devflow_") and line.endswith(": allow")},
+                             allowed.get(name, set()))
             if name == "devflow-delivery":
                 self.assertIn('"git commit -m *": ask', header)
             if name == "devflow-development":

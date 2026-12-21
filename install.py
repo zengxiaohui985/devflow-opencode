@@ -137,8 +137,6 @@ def render_agent(name, template, cfg, root, projects, locations, library, knowle
             reads, exclusions = knowledge_rules(knowledge)
             header = append_permissions(header, "read", reads)
     folders.extend(locations[key] for key in skills)
-    if "__DEVFLOW_COMMAND__" in template:
-        folders.append(cfg / "scripts")
     rules = ['  external_directory:', '    "*": ask']
     for path in dict.fromkeys(folders):
         rules.extend(f"    {json.dumps(pattern, ensure_ascii=False)}: allow"
@@ -160,7 +158,7 @@ def render_agent(name, template, cfg, root, projects, locations, library, knowle
                 for prefix in (".." + sep, ".." + sep + "*" + sep):
                     denied.add(prefix + folder.name + sep + "*")
         header = append_permissions(header, "edit", [(p, "deny") for p in sorted(denied)])
-    return (header + "\n---\n" + body).replace("__DEVFLOW_COMMAND__", helper_command(cfg)).encode()
+    return (header + "\n---\n" + body).encode()
 
 
 def cli(*args):
@@ -170,7 +168,8 @@ def cli(*args):
     # 用进程私有临时文件接收完整输出，不把其他 Skill 的正文写入安装日志。
     with tempfile.TemporaryFile() as output:
         result = subprocess.run([exe, "--pure", *args], stdout=output, stderr=subprocess.PIPE,
-                                timeout=45, env={**os.environ, "NO_COLOR": "1"})
+                                timeout=180 if args[:2] == ("debug", "agent") else 45,
+                                env={**os.environ, "NO_COLOR": "1"})
         check(result.returncode == 0, f"OpenCode 检查失败，请单独运行 opencode {' '.join(args)}")
         output.seek(0)
         return output.read().decode("utf-8", errors="replace")
@@ -181,16 +180,6 @@ def config_dir():
     match = re.search(r"^config\s+(.+)$", raw, re.MULTILINE)
     check(match and Path(match[1].strip()).is_absolute(), "不能确定 OpenCode 全局配置目录")
     return Path(match[1].strip()).resolve()
-
-
-def helper_command(cfg):
-    # 使用 OpenCode 终端可直接调用的启动器，避免 PowerShell 对带引号可执行文件的特殊语法。
-    launcher = "python3"
-    if os.name == "nt":
-        launcher = "py -3" if shutil.which("py") else "python"
-    script = (cfg / "scripts/devflow_workspace.py").as_posix()
-    check(not any(c in script for c in "'\"$`%!*?\r\n"), "配置路径包含不支持的 shell 或权限模式字符")
-    return f'{launcher} -I -B -X utf8 "{script}"'
 
 
 def check_package():
@@ -223,6 +212,11 @@ def payload(cfg, root=None, projects=(), locations=None, knowledge=None):
         files[rel] = render_agent(name, template, cfg, root, projects, locations, library, knowledge)
     for script_rel in (Path("scripts/devflow_workspace.py"), Path("scripts/devflow_state.py")):
         files[script_rel] = (KIT / "opencode" / script_rel).read_bytes()
+    tool = Path("tools/devflow.ts")
+    template = (KIT / "opencode" / tool).read_text(encoding="utf-8")
+    check(template.count("__DEVFLOW_PYTHON__") == 1 and Path(sys.executable).is_absolute(),
+          "无法绑定 OpenCode 工具或 Python 解释器")
+    files[tool] = template.replace("__DEVFLOW_PYTHON__", json.dumps(sys.executable)).encode()
     source = KIT / "devflow-skills"
     for name in SKILLS:
         folder = source / "skills" / name
@@ -408,19 +402,18 @@ def persist_windows(root, name=ENV):
 
 def verify(cfg, root):
     installed = json.loads(cli("debug", "agent", PRIMARY))
-    check(installed["mode"] == "primary" and helper_command(cfg) in installed["prompt"],
+    check(installed["mode"] == "primary" and "devflow_state_record" in installed["prompt"],
           "总指挥加载来源不匹配，检查同名项目配置")
     listed = cli("agent", "list").splitlines()
     for name in AGENTS:
         mode = "primary" if name == PRIMARY else "subagent"
         check(f"{name} ({mode})" in listed, f"未加载角色：{name}")
     check_skills(cfg, payload(cfg), True)
-    # 运行的确实是刚安装的脚本，而不是仓库里的同名脚本。
-    args = helper_command(cfg).split(' "', 1)[0].split()
-    result = subprocess.run([*args, str(cfg / "scripts/devflow_workspace.py"), "root"],
-                            capture_output=True, encoding="utf-8", timeout=15)
-    check(result.returncode == 0 and Path(json.loads(result.stdout)["workspace_root"]) == root,
-          "工作区检查失败，核对 Python 版本和 DEVFLOW_WORKSPACE")
+    # 从真实 OpenCode 工具入口只读验证发现、角色和 Python 绑定。
+    response = json.loads(cli("debug", "agent", PRIMARY, "--tool", "devflow_root", "--params", "{}"))
+    result = json.loads(response["result"]["output"])
+    check(Path(result.get("workspace_root", "")) == root,
+          "工作区检查失败，核对 OpenCode 自定义工具、Python 和 DEVFLOW_WORKSPACE")
 
 
 def main():
@@ -499,7 +492,7 @@ def main():
             print(f"export {ENV}={shlex.quote(str(root))}")
             print(f"export {API_ENV}={shlex.quote(str(library))}")
             print(f"export {PROJECTS}={shlex.quote(project_value)}")
-    print(f"检查通过：1 个总指挥、5 个子角色、{len(SKILLS)} 个 Skill、工作区脚本。")
+    print(f"检查通过：1 个总指挥、5 个子角色、{len(SKILLS)} 个 Skill、DevFlow 结构化工具与工作区脚本。")
 
 
 if __name__ == "__main__":

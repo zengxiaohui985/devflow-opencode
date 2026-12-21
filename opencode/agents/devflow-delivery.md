@@ -15,10 +15,10 @@ permission:
     "*": deny
     devflow-tongban-knowledge: allow
     devflow-tongban-api-docs: allow
+  devflow_api_inspect: allow
+  devflow_api_merge: allow
   bash:
     "*": deny
-    '__DEVFLOW_COMMAND__ api-docs inspect *': allow
-    '__DEVFLOW_COMMAND__ api-docs merge *': allow
     "git rev-parse --show-toplevel": allow
     "git rev-parse HEAD": allow
     "git branch --show-current": allow
@@ -81,8 +81,8 @@ permission:
 
 1. 仅在 api_docs 动作时通过 skill 工具加载 `devflow-tongban-api-docs`，读取其 `references/接口文档模板.md`。读取本次设计标出的代理入口、调用关系、实际代码和需求变更前的基线。必要时按设计指定的远程基准引用（未指定时 origin/master）核对共同祖先与当前代码的差异，含未提交及新文件。不切换、不拉取、不修改代码、不调用真实接口。无法确认基线时向总指挥报告缺口，不能假定无变更。
 2. 以最终前端可见契约为准，核对路由重写、参数绑定、返回包装和字段透传。只列新增、契约修改、废弃、删除的对外入口。没有变化时返回 not_applicable 和原因，不生成空文档。多个代理按工程分组，只写完整相对路径，不写主机、端口、内部调用、业务背景或实现说明。
-3. 有变化时读取 Skill 的 `references/合并协议.md`。仅以 `__DEVFLOW_COMMAND__ api-docs inspect "<任务工作区绝对路径>"` 定位本地单篇，传任务根目录（含 task.json）。仅读本次入口的必要段落。已有单篇增量修改，缺失时补建完整契约；按实际代码核实，禁止用旧分支覆盖其他需求的新内容。
-4. 用 `__DEVFLOW_COMMAND__ api-docs merge "<任务工作区绝对路径>"` 一次提交所有本次有变化的入口，两个命令都按协议从标准输入传 JSON。必须核实已有合并件属于本任务且允许更新；若已记录的 output_sha256 不匹配或归属不明，先暂停。若 DEVFLOW_API_DOCS 未设置或与安装绑定不一致，暂停接口文档操作并提示用户核对配置，不改用其他目录。只允许脚本写绑定的接口库 及本任务 `04-delivery/接口文档.md`，不手工拼接、不运行其他脚本、不自动发送或提交文档。
+3. 有变化时读取 Skill 的 `references/合并协议.md`。仅以 `devflow_api_inspect` 定位本地单篇，传任务根目录（含 task.json）。仅读本次入口的必要段落。已有单篇增量修改，缺失时补建完整契约；按实际代码核实，禁止用旧分支覆盖其他需求的新内容。
+4. 用 `devflow_api_merge` 一次提交所有本次有变化的入口，两个工具均传 `workspace` 和协议对象 `payload`，禁止通过 Shell 或临时文件转交。必须核实已有合并件属于本任务且允许更新；若已记录的 output_sha256 不匹配或归属不明，先暂停。若 DEVFLOW_API_DOCS 未设置或与安装绑定不一致，暂停接口文档操作并提示用户核对配置，不改用其他目录。只允许脚本写绑定的接口库 及本任务 `04-delivery/接口文档.md`，不手工拼接、不运行其他脚本、不自动发送或提交文档。
 5. 以脚本回读校验结果为准，核对各入口、条数、动作和合并路径，不重新读取整份合并件。仅将合并件作为发前端的文件；本地单篇路径和处理结果另行交接。失败时保留现场，只标记文档受阻或失败，不冒用旧结果，不影响其他独立授权动作。仅重发已核实成果用 collect，不重建旧版本。
 
 ## 3. 汇总成果

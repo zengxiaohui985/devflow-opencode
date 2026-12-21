@@ -163,14 +163,19 @@ class InsightsTest(unittest.TestCase):
             add_bash("s1", 8100, 8250, 'python3 -I -B -X utf8 "/cfg/scripts/devflow_workspace.py" state inspect "/secret/72474"', 0)
             add_bash("s2", 9100, 9300, 'python3 -I -B -X utf8 "/cfg/scripts/devflow_workspace.py" state dispatch "/secret/72474" <<\'EOF\'\n{"secret":"abc"}\nEOF', 0)
             add_bash("s2", 9300, 9400, 'python3 -I -B -X utf8 "/cfg/scripts/devflow_workspace.py" state record "/secret/72474"', 3)
+            for op, status in [("inspect", "completed"), ("user_event", "completed"), ("record", "error")]:
+                data = dict(type="tool", tool="devflow_state_" + op,
+                            state=dict(status=status, time=dict(start=9410, end=9440),
+                                       input=dict(payload={"question": "机密问题"})))
+                db.execute("INSERT INTO part VALUES ('s2', 'root', ?)", (json.dumps(data),))
             db.commit()
         with closing(insights.connect(self.path)) as db:
             data = insights.analyze(db, "root")
         stat = data["agents"]["devflow-orchestrator"]
-        self.assertEqual(stat["state_calls"], 3)
-        self.assertEqual(stat["state_inspect"], 1)
-        self.assertEqual(stat["state_writes"], 2)
-        self.assertEqual(stat["state_ok"], 1)
+        self.assertEqual(stat["state_calls"], 6)
+        self.assertEqual(stat["state_inspect"], 2)
+        self.assertEqual(stat["state_writes"], 4)
+        self.assertEqual(stat["state_ok"], 2)
         self.assertEqual(stat["state_messages"], 2)
         self.assertEqual(stat["state_only"], 2)
         report = insights.render(data)
@@ -178,6 +183,7 @@ class InsightsTest(unittest.TestCase):
         self.assertIn("状态退出码 3（版本冲突）", report)
         self.assertNotIn("/secret/72474", report)
         self.assertNotIn("机密输出", report)
+        self.assertNotIn("机密问题", report)
 
     def test_unavailable(self):
         self.assertNotEqual(self.run_cli("--session", "missing").returncode, 0)
