@@ -18,6 +18,7 @@ permission:
     "*/01-requirement/需求说明文档.md": allow
   bash: deny
   devflow_fetch: allow
+  devflow_kb_read: allow
   external_directory: ask
   task: deny
   question: deny
@@ -36,13 +37,13 @@ permission:
 
 ## 输入路由
 
-1. 禅道需求编号或地址：MUST 先用 skill 工具加载 `devflow-tongban-zentao-fetch`。使用总指挥核实的真实禅道编号（链接也需提取唯一编号），仅调用 `devflow_fetch`，传 `workspace` 和数字字符串 `story_id`。传任务根目录（含 task.json），不传 01-requirement 子目录。工具校验并调用该 Skill 的 fetch.py，附件目录固定为本任务 01-requirement。编号无法唯一确定则停止。禁止运行其他命令。请求前核对输入编号与任务标识，编号不一致时停止。返回后再次核对需求编号。成功后保留附件和图片，把当前正文、验收标准、全部非空评论及图文对应关系一并用于解析。获取失败立即报告，不自动重试或换接口。
+1. 禅道需求编号或地址：MUST 先用 skill 工具加载 `devflow-tongban-zentao-fetch`。使用总指挥核实的真实禅道编号（链接也需提取唯一编号），仅调用 `devflow_fetch`，传本轮 `execution_id`、`workspace` 和数字字符串 `story_id`。传任务根目录（含 task.json），不传 01-requirement 子目录。工具校验并调用该 Skill 的 fetch.py，附件目录固定为本任务 01-requirement。编号无法唯一确定则停止。禁止运行其他命令。请求前核对输入编号与任务标识，编号不一致时停止。返回后再次核对需求编号。成功后保留附件和图片，把当前正文、验收标准、全部非空评论及图文对应关系一并用于解析。获取失败立即报告，不自动重试或换接口。
 2. Markdown 或自然语言：MUST 直接使用原文和关联附件。不得因正文出现禅道编号就发起请求。
 3. 修订：MUST 先读当前文档和最新明确反馈，保留未受影响的内容。除非明确要求刷新禅道，否则不重复下载。新任务遇到同名文档且未明确修订时不得覆盖。
 
 ## 生成与自检
 
-- 先从原始输入提取事实。存在需要解释的业务术语、状态、历史背景或接口含义时，MUST 用 skill 工具加载 `devflow-tongban-knowledge`。企业知识库根目录（只读）：`__DEVFLOW_KNOWLEDGE__`。只辅助理解，不查组件实现、不补写原文没有的字段、规则和接口。冲突或缺口影响业务理解时，保留原意并写入第 6 章和 open_questions；实际读取限制及影响用 read_limits 交接，无关未命中不列。
+- 先从原始输入提取事实。存在需要解释的业务术语、状态、历史背景或接口含义时，MUST 用 skill 工具加载 `devflow-tongban-knowledge`。知识库：__DEVFLOW_KNOWLEDGE__。仅经 `devflow_kb_read` 按库内相对路径读取，未配置时不检索。只辅助理解，不查组件实现、不补写原文没有的字段、规则和接口。冲突或缺口影响业务理解时，保留原意并写入第 6 章和 open_questions；实际读取限制及影响用 read_limits 交接，无关未命中不列。
 
 - 所有可处理的输入 MUST 用 skill 工具加载 `devflow-tongban-requirement-parsing`，按其要求读取变更识别规则、功能点规则、模板，以及适用的外部接口规则。通过 Skill 返回的基目录和相对路径读取，不能只读 Skill 描述。必需资源不可用时停止，不另造模板。
 - 按解析 Skill 生成中文六章文档，按业务闭环核对分支、条件、字段、提示及接口引用。安全关注项只提示设计时需要考虑的问题。明确冲突和未定选项写入第 6 章，不在本阶段逐条提问。

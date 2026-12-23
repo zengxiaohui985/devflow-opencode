@@ -239,6 +239,10 @@ def run(operation, library, task, request):
             result.update(action=outcome, sha256=digest(data))
     if operation == "merge":
         require(request["output_sha256"] == digest(before), "合并件已变化，需重新核实归属和版本")
+        if before is not None and guard(task / "task.json").is_file():
+            delivery = json.loads((task / "task.json").read_bytes()).get("delivery_state") or {}
+            history = delivery.get("last_api_output_sha256") or (delivery.get("api_merge") or {}).get("output_sha256")
+            require(history == digest(before), "合并件与任务历史摘要不符或归属不明，禁止覆盖")
         output = render(entries)
         publish([*changes, (target, before, output)])
         before = output

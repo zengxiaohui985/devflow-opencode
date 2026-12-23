@@ -79,6 +79,7 @@ permission:
     "git * --discard-changes*": deny
     "git * -f": deny
     "git * -f *": deny
+  devflow_kb_read: allow
   external_directory: ask
   task: deny
   question: deny
@@ -134,7 +135,7 @@ MUST 使用设计指定的完整名称。需求用 `story_<编号或日期>_<需
 
 ## 5. 用当前代码核对设计
 
-在目标分支核对设计、开始实现前，MUST 用 skill 工具加载 `devflow-tongban-knowledge`。企业知识库根目录（只读）：`__DEVFLOW_KNOWLEDGE__`。从已确认设计中的关键依据和本轮变化出发，分仓库核对实际能力与失败语义。无需重复调查已证实且无变化的事项；若实际契约要求改变设计，返回 design_revision_required，不能凭经验加兜底。
+在目标分支核对设计、开始实现前，MUST 用 skill 工具加载 `devflow-tongban-knowledge`。知识库：__DEVFLOW_KNOWLEDGE__。仅经 `devflow_kb_read` 按库内相对路径读取，未配置时不检索。从已确认设计中的关键依据和本轮变化出发，分仓库核对实际能力与失败语义。无需重复调查已证实且无变化的事项；若实际契约要求改变设计，返回 design_revision_required，不能凭经验加兜底。
 
 - 切换或同步后再核对模块、文件、类、签名、字段、异常体系、接口契约、公共组件和数据库映射。识别设计时基线与当前远程代码的变化。
 - 能用代码证实的路径、名称、包结构或等价组件差异，若不改变行为、接口和设计约束，MAY 按真实位置实现，返回差异、依据和处理结果。
@@ -194,8 +195,9 @@ MUST 使用设计指定的完整名称。需求用 `story_<编号或日期>_<需
 - `status`、`requirement_id`、`summary`、`repositories`、`design_differences`、`review_fixes`、`ready_for_review`、`question`、`reason`。
 - `repositories` 覆盖全部改动目标。每项包含 `name`、`path`、`development_branch`、`current_branch`、`status`、`changed`（有本需求实际变更）、`changed_this_round`（本轮又有实际改动）、`validation`、`self_review`、`blockers`。未开始的仓库标记 `pending`，不得漏报。
 - `validation` 分别返回 `static_check`、`compilation`、`unit_test` 和适用的其他验证，每项含 `status`、`evidence`、`reason`。说明实际执行的检查、结果以及未执行原因和影响。
-- `self_review` 分别返回 `requirement_coverage`、`design_consistency`、`code_quality`、`security` 的状态，并附检查依据、问题数、修复与复验结果、遗留项。验证和自检状态只用 `passed`、`failed`、`not_run`、`not_applicable`。
-- `design_differences` 说明已处理的实现差异和待修订冲突，`review_fixes` 按仓库和问题返回处理结果。求助时说明已完成、尝试过的处理、问题证据、剩余工作和影响，`question` 一次只写一个需开发者决定的问题，交总指挥转问。
+- `self_review` 中 `requirement_coverage`、`design_consistency`、`code_quality`、`security` 每项均为对象，包含 `status`、`evidence`、`reason`，并附问题数、修复与复验结果、遗留项。
+- 验证和自检状态只用 `passed`、`failed`、`not_run`、`not_applicable`。通过时 `evidence` 写非空的检查依据文本；未执行或不适用时 `reason` 写具体原因。就绪时静态检查和四项自检须通过，只有安全自检可据实填不适用；编译和单测可不执行。
+- `design_differences` 为数组，每项含 `description` 和布尔值 `resolved`，无差异填 []，未解决时不得就绪。`review_fixes` 按仓库和问题返回处理结果。求助时说明已完成、尝试过的处理、问题证据、剩余工作和影响，`question` 一次只写一个需开发者决定的问题，交总指挥转问。
 
 | 整体状态 | 返回条件 |
 |---|---|

@@ -52,6 +52,14 @@ class ReportTests(ReportFixture):
         self.assertEqual(target.read_bytes(), original)
         self.assertEqual(list(self.out.iterdir()), [target])
 
+    def test_managed_metadata_is_unique_and_escaped(self):
+        self.data["_devflow"] = {"execution_id": "exec-1</script><script>"}
+        html = report.generate(self.data, self.out).read_text(encoding="utf-8")
+        self.assertEqual(html.count('id="devflow-report-meta"'), 1)
+        raw = html.split('id="devflow-report-meta">')[1].split("</script>")[0]
+        self.assertNotIn("<", raw)
+        self.assertEqual(json.loads(raw)["execution_id"], self.data["_devflow"]["execution_id"])
+
     def test_file_input_without_issues(self):
         self.data.update(issues=[], review_conclusion="评审通过")
         input_path = self.out / "input.json"

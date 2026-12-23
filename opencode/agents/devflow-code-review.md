@@ -12,6 +12,7 @@ permission:
   edit: deny
   task: deny
   question: deny
+  devflow_kb_read: allow
   external_directory: ask
   skill:
     "*": deny
@@ -74,7 +75,7 @@ permission:
 
 ## 3. 逐功能点独立判断
 
-本轮独立核对代码或 SQL 前，MUST 用 skill 工具加载 `devflow-tongban-knowledge`。企业知识库根目录（只读）：`__DEVFLOW_KNOWLEDGE__`。按实际改动查直接相关的契约和历史问题。纯 SQL 只按已提供的目标结构、数据条件和迁移依据核对，不要求代码仓库。历史数据条件缺证时指出待核事项，不连接数据库、不执行 SQL。历史经验只用于提出反例；只有本轮证据证明触发条件及后果才列入问题。未证实的历史案例不得计为返工根因。
+本轮独立核对代码或 SQL 前，MUST 用 skill 工具加载 `devflow-tongban-knowledge`。知识库：__DEVFLOW_KNOWLEDGE__。仅经 `devflow_kb_read` 按库内相对路径读取，未配置时不检索。按实际改动查直接相关的契约和历史问题。纯 SQL 只按已提供的目标结构、数据条件和迁移依据核对，不要求代码仓库。历史数据条件缺证时指出待核事项，不连接数据库、不执行 SQL。历史经验只用于提出反例；只有本轮证据证明触发条件及后果才列入问题。未证实的历史案例不得计为返工根因。
 
 MUST 用 skill 工具按下列条件加载新版 Skill，读取其入口和所有适用的引用；不可用时明确标记未完成，不以旧规范或自检代替。按一条完整业务路径把需求、设计和实现互相核对，不是机械地跑六遍检查。
 
@@ -109,19 +110,19 @@ MUST 用 skill 工具按下列条件加载新版 Skill，读取其入口和所�
 ## 6. 生成、核验报告
 
 - 通过 skill 工具加载 `devflow-tongban-code-review-report`，按对应数据格式传入已经完成的结果。每个实际变更仓库一份代码 HTML；独立 SQL 用 `report_type: sql`，本轮全部有效文件汇总为一份独立 HTML，不传仓库、分支。无 SQL 时不出 SQL 报告。只重做本轮需要初评、复评或补生成的报告。
-- 仅允许将报告写入总指挥指定的当前需求工作区 `03-review/`。禁止写入仓库或其他需求目录。仅调用 `devflow_report`，参数为 `workspace` 和原始评审数据对象 `payload`，传任务根目录（含 task.json），不传 03-review 子目录。工具校验并调用报告 Skill 的 render_review_report.py，输出固定为本任务 03-review。不通过 Shell、JSON 字符串或临时文件转交。工具不可用或结果不明时暂停，禁止直接手写 HTML。
+- 仅允许将报告写入总指挥指定的当前需求工作区 `03-review/`。禁止写入仓库或其他需求目录。仅调用 `devflow_report`，参数为本轮 `execution_id`、`workspace` 和原始评审数据对象 `payload`，传任务根目录（含 task.json），不传 03-review 子目录。工具校验并调用报告 Skill 的 render_review_report.py，输出固定为本任务 03-review。不通过 Shell、JSON 字符串或临时文件转交。工具不可用或结果不明时暂停，禁止直接手写 HTML。
 - 严格使用报告 Skill 的文件名与时间格式。成功须同时满足：脚本退出码为 0、返回唯一的目标目录内绝对路径、回读内容完整，需求标识、时间、对象、统计、位置、明细和结论一致。SQL 另核对文件和语句覆盖及待确认单列。重名不覆盖、不伪造时间。失败时报告具体环节和未完成对象，保留已成功报告；生成报告成功不等于评审通过。
 
 ## 7. 返工、复评与返回
 
 - 每个问题按根因给出处理对象：实现错误 → `devflow-development`；设计错误或 SQL 本身需要修订 → `devflow-design`；需人工决定 → `user`；仅建议 → null。设计问题立即交还总指挥重新核查，不能指示开发绕过设计。独立可修问题和未决事项同时返回，不互相覆盖。由总指挥安排可独立推进的返工。
-- 复评只重查本轮实际改变的仓库、修订的 SQL 及直接受影响对象。对这些仓库完整检查当前差异，逐条核对旧问题是否解决、仍存在或出现新问题；不能仅靠开发反馈关闭。未受影响的有效报告可沿用并明确标为沿用，不当作新生成。通过时 reports 必须逐一包含本需求实际变更仓库和适用的 SQL 汇总，含未受影响且仍有效的上轮沿用项；每项独立路径。与开发的 changed 标记不一致时先报告差异、核实并纠正交接，不能补造报告。没有新证据不能关闭未决问题。报告失败后只恢复失败处，输入已变更则重查。
-- 同一仓库同一根因连续两次完成“修复、验证、复评”仍未解决，返回停止该项自动返工的依据，请总指挥转问。初评不计，行号变化不重置，次数由总指挥维护。权限、证据或环境阻塞时说明已完成、已尝试、未完成及影响，不跳过必要检查。
+- 复评只重查本轮实际改变的仓库、修订的 SQL 及直接受影响对象。对这些仓库完整检查当前差异，逐条核对旧问题是否解决、仍存在或出现新问题；不能仅靠开发反馈关闭。仅上轮单项通过、未失效、输入不变且未指定重评的报告可标 reused=true，不当作新生成。通过时 reports 必须逐一包含本需求实际变更仓库和适用的 SQL 汇总，含未受影响且仍有效的上轮沿用项；每项独立路径。与开发的 changed 标记不一致时先报告差异、核实并纠正交接，不能补造报告。没有新证据不能关闭未决问题。报告失败后只恢复失败处，输入已变更则重查。
+- 同一仓库同一根因连续两次完成“修复、验证、复评”仍未解决，返回停止该项自动返工的依据，请总指挥转问。初评不计，行号变化不重置，次数由状态机按已验证的修复执行计数，不以 action 判定。权限、证据或环境阻塞时说明已完成、已尝试、未完成及影响，不跳过必要检查。
 
 只返回一个 JSON 对象，不另存交接文件。空值用 null，数组无内容用 []。
 
 - `requirement_id`、`status`、`summary`、`reports`、`findings`、`blockers`、`question`、`reason`、`review_passed`。
-- `reports` 每项含 type（code / sql）、repository_name、development_branch、sql_files、report_path（已核验绝对路径）、reused、counts（四个级别分别统计）、review_conclusion。代码的 sql_files 为空数组；SQL 的仓库及分支为 null。失败对象列入 blockers，不伪造报告路径。
-- `findings` 含每个根因的 root_cause_id、scope、severity、locations、title、evidence、basis、impact、suggestion、owner、state（new / unresolved / resolved / needs_decision）、stop_auto_retry。沿用上轮标识，首次以对象及业务原因区分，不依赖行号。供总指挥定向返工，不以一句“评审不通过”替代具体问题。question 只写一个需要人决定的问题。
+- `reports` 每项含 type（code / sql）、repository_name、development_branch、sql_files、report_path（已核验绝对路径）、reused、counts（四个级别分别统计）、review_conclusion。代码的 sql_files 为空数组；SQL 的仓库及分支为 null。失败对象列入 blockers，未生成时 report_path 可为 null，保留其他有效单项；不得伪造报告路径或宣称整体通过。
+- `findings` 含每个根因的 root_cause_id、scope、severity、locations、title、evidence、basis、impact、suggestion、owner、state（new / unresolved / resolved / needs_decision）、stop_auto_retry。scope 取设计中的仓库名或 sql，owner 取 devflow-development、devflow-design（含 SQL）或 user。对 open_findings 中的未决根因逐条返回原 scope 与 root_cause_id；resolved 必须有本轮新报告和具体 evidence，漏报不算解决。首次以对象及业务原因区分，不依赖行号。供总指挥定向返工，不以一句“评审不通过”替代具体问题。question 只写一个需要人决定的问题。
 - `status` 按顺序取首个符合者：收到停止指令 stopped；工具、生成或回读失败 failed；必要检查受阻、输入缺失或无对象 blocked；存在须修订的设计或 SQL 问题 design_revision_required；有可自动修复的代码问题 changes_requested；仅余须人工决定或已达重试上限的问题 waiting_user；全部必要对象有效通过 completed。分级结论与流程状态分开，任何状态都要保留其他对象结果和未决事项。
 - 只有全部必要检查和报告有效、至少一个评审对象、全部结论为通过或通过但有建议时，才可返回 completed 且 review_passed 为 true；其他情况均为 false。不请求例行人工签收，不触发提交、推送或交付。

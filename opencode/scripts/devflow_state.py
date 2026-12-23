@@ -2,10 +2,12 @@
 from contextlib import contextmanager
 from datetime import datetime
 from hashlib import sha256
+from html.parser import HTMLParser
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath, PurePosixPath
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -14,12 +16,13 @@ SCHEMA_VERSION = 2
 STATE_FILE = "task.json"
 LEGACY_STATE_FILE = "task.yaml"
 LOG_REL = Path("logs") / "flow-log.md"
-ALLOWED_AGENTS = {
-    "devflow-requirement",
-    "devflow-design",
-    "devflow-development",
-    "devflow-code-review",
-    "devflow-delivery",
+COMMON_STATUSES = {"completed", "blocked", "failed", "stopped"}
+ROLE_STATUSES = {
+    "devflow-requirement": COMMON_STATUSES,
+    "devflow-design": COMMON_STATUSES | {"waiting_user"},
+    "devflow-development": COMMON_STATUSES | {"waiting_user", "design_revision_required", "skipped"},
+    "devflow-code-review": COMMON_STATUSES | {"waiting_user", "changes_requested", "design_revision_required"},
+    "devflow-delivery": COMMON_STATUSES | {"waiting_user", "partial"},
 }
 STAGE_FOR_AGENT = {
     "devflow-requirement": "REQUIREMENT_RUNNING",
@@ -137,9 +140,25 @@ def acquire_lock(ws_root, task_id, plain_fn):
 
 def resolve_task_dir(path, configured_root_fn, plain_fn):
     root = plain_fn(Path(path))
-    ensure(root.is_absolute() and root.is_dir(), "必须指定已有任务目录绝对路径")
-    root = root.resolve(strict=True)
     ws_root = configured_root_fn()
+    ensure(root.is_absolute() and root.parent == ws_root, "必须指定工作区直接子目录绝对路径")
+    # 只在临时路径已经消失时定位正式目录，不跨任务搜索或猜测。
+    if not root.exists() and root.name.startswith(".pending-"):
+        rid = root.name[len(".pending-"):]
+        candidates = []
+        for p in ws_root.iterdir():
+            if not p.name.startswith(rid + "-") or not plain_fn(p).is_dir():
+                continue
+            f = plain_fn(p / STATE_FILE)
+            if not f.is_file():
+                continue
+            saved = load_state(f)
+            if saved.get("requirement_id") == rid and saved.get("workspace") in (str(root), str(p)):
+                candidates.append(p)
+        ensure(len(candidates) == 1, "无法唯一定位已定名任务", code=5, error_code="STATE_LOG_CONFLICT")
+        root = candidates[0]
+    ensure(root.is_dir(), "必须指定已有任务目录绝对路径")
+    root = root.resolve(strict=True)
     ensure(root.parent == ws_root, "任务不在当前 DEVFLOW_WORKSPACE 的直接子目录中")
     state_path = plain_fn(root / STATE_FILE)
     legacy_path = plain_fn(root / LEGACY_STATE_FILE)
@@ -161,8 +180,33 @@ def load_state(state_path):
         raise StateError(f"task.json 读取或解析失败：{exc}", code=5, error_code="STATE_LOG_CONFLICT") from exc
     ensure(isinstance(data, dict) and data.get("schema_version") == SCHEMA_VERSION,
            "task.json 结构或 schema_version 异常", code=5, error_code="STATE_LOG_CONFLICT")
-    ensure(isinstance(data.get("revision"), int) and data["revision"] >= 1,
+    ensure(type(data.get("revision")) is int and data["revision"] >= 1,
            "task.json 缺少合法 revision", code=5, error_code="STATE_LOG_CONFLICT")
+    ensure(isinstance(data.get("workspace"), str) and isinstance(data.get("requirement_id"), str),
+           "任务标识或目录无效", code=5, error_code="STATE_LOG_CONFLICT")
+    # 兼容既有 v2；读取不迁移文件，缺失的证据不视为成功。
+    data.setdefault("last_idempotency", None)
+    data.setdefault("pending_rename", None)
+    data.setdefault("aborted_executions", [])
+    data.setdefault("pending_verification", None)
+    data.setdefault("open_findings", {})
+    data.setdefault("delivery_epoch", 0)
+    delivery = data.setdefault("delivery_state", {})
+    delivery.setdefault("last_api_output_sha256", (delivery.get("api_merge") or {}).get("output_sha256"))
+    delivery.setdefault("open_blockers", {})
+    # 旧 v2 可能已移动目录却仍保存临时路径；只在唯一同编号且有已登记文档时补内存意图。
+    actual = state_path.parent
+    if Path(data.get("workspace") or "") != actual and not data["pending_rename"]:
+        rid = data["requirement_id"]
+        source = actual.parent / f".pending-{rid}"
+        title = actual.name.removeprefix(rid + "-")
+        matches = [p for p in actual.parent.iterdir()
+                   if p.name.startswith(rid + "-") and (p / STATE_FILE).is_file()]
+        ensure(matches == [actual] and not source.exists() and Path(data["workspace"]) == source
+               and data["artifacts"].get("requirement_document") and not data.get("in_flight"),
+               "任务目录与状态路径不一致，缺少唯一归属或提取证据", code=5, error_code="STATE_LOG_CONFLICT")
+        data["pending_rename"] = dict(requirement_id=rid, source=str(source), target=str(actual),
+                                     title=title, prepared_revision=data["revision"])
     return data
 
 
@@ -295,10 +339,10 @@ def check_file_in_subdir(task_dir, raw_path, subdir, plain_fn, label):
 
 def rewrite_paths(obj, old_prefix, new_prefix):
     if isinstance(obj, str):
-        if obj == old_prefix:
-            return new_prefix
-        if obj.startswith(old_prefix + os.sep) or obj.startswith(old_prefix + "/"):
-            return new_prefix + obj[len(old_prefix):]
+        cls = PureWindowsPath if PureWindowsPath(old_prefix).drive else PurePosixPath
+        path = cls(obj)
+        if ".." not in path.parts and path.is_relative_to(old_prefix):
+            return str(cls(new_prefix) / path.relative_to(old_prefix))
         return obj
     if isinstance(obj, list):
         return [rewrite_paths(x, old_prefix, new_prefix) for x in obj]
@@ -307,17 +351,21 @@ def rewrite_paths(obj, old_prefix, new_prefix):
     return obj
 
 
-def sanitize_title(title):
+def sanitize_title(title, *, required=True):
     label = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", str(title or "")).strip().rstrip(" .")
-    ensure(label and label.strip("- ."), "标题清理后为空，无法作为目录名")
+    if not label.strip("- ."):
+        ensure(not required, "标题清理后为空，无法作为目录名")
+        return ""
     return label
 
 
-def check_idempotency(state, key, payload):
+def check_idempotency(state, operation, key, payload):
     if not key:
         return None
     last = state.get("last_idempotency")
-    if not isinstance(last, dict) or last.get("key") != key:
+    if (not isinstance(last, dict) or last.get("key") != key
+            or last.get("operation") != operation
+            or last.get("committed_revision") != state["revision"]):
         return None
     digest = payload_digest(payload)
     if last.get("payload_hash") != digest:
@@ -326,6 +374,28 @@ def check_idempotency(state, key, payload):
     resp["changed"] = False
     resp["replayed"] = True
     return resp
+
+
+def check_transition(state, operation, key, payload):
+    # 允许最后一次成功写入的原样回放（包括完结回执），不再执行任何动作。
+    replay = check_idempotency(state, operation, key, payload)
+    if replay is not None:
+        return replay
+    if operation == "record":
+        ensure(key not in state["aborted_executions"], "执行已撤销，拒绝迟到回执")
+    expected = payload.get("expected_revision")
+    ensure(type(expected) is int and expected == state["revision"],
+           f"版本冲突：预期 {expected}，实际 {state['revision']}",
+           code=3, error_code="REVISION_CONFLICT")
+    if state.get("pending_rename"):
+        ensure(operation == "user" and payload.get("type") in ("resume_rename", "set_requirement_title"),
+               "定名未完成，请先恢复定名", code=5, error_code="STATE_LOG_CONFLICT")
+    if state.get("pending_verification"):
+        ensure(operation == "user" and payload.get("type") in ("verify_pending", "stop"),
+               "存在未核实的中断执行，仅允许独立 verify_pending 或 stop")
+    ensure(state["current_stage"] != "COMPLETED", "任务已完结，禁止继续写入",
+           error_code="PRECONDITION_FAILED")
+    return None
 
 
 def commit_state(task_dir, state_path, state, *, stage_from, event, reason, scope, next_action,
@@ -340,8 +410,11 @@ def commit_state(task_dir, state_path, state, *, stage_from, event, reason, scop
     if response is not None:
         response["revision"] = state["revision"]
         response["time"] = ts
+    state["last_idempotency"] = None
     if idem_key and response is not None:
         state["last_idempotency"] = {
+            "operation": event.partition(":")[0],
+            "committed_revision": state["revision"],
             "key": idem_key,
             "payload_hash": payload_digest(idem_payload),
             "response": dict(response),
@@ -385,6 +458,7 @@ def apply_user_event(task_dir, state, uev, plain_fn):
     if etype in ("invalidate_design", "invalidate_requirement"):
         reason = sanitize_text(uev.get("reason") or uev.get("instruction"), 300)
         ensure(bool(reason), "失效操作必须说明原因")
+        reset_delivery(state, set(state["repo_state"]))
         if state["confirmations"].get("design"):
             state["confirmations"]["design"]["valid"] = False
         for key in ("development", "review", "delivery"):
@@ -536,6 +610,10 @@ def cmd_init(configured_root_fn, plain_fn):
 def cmd_inspect(workspace_path, configured_root_fn, plain_fn):
     _, task_dir, state_path = resolve_task_dir(workspace_path, configured_root_fn, plain_fn)
     state = load_state(state_path)
+    intent = state["pending_rename"]
+    repair = bool(intent or Path(state["workspace"]) != task_dir)
+    conflict = bool(intent and task_dir == Path(intent["source"]) and Path(intent["target"]).exists())
+    title_needed = task_dir.name.startswith(".pending-") and TITLE_QUESTION in state["pending_questions"]
     log_sync = verify_log_sync(task_dir, state, plain_fn)
     snap_current = None
     if state.get("design_snapshot"):
@@ -555,6 +633,10 @@ def cmd_inspect(workspace_path, configured_root_fn, plain_fn):
     return {
         "ok": True,
         "changed": False,
+        "actual_workspace": str(task_dir),
+        "pending_path_repair": repair,
+        "repair_action": ("set_requirement_title" if conflict or (title_needed and not repair)
+                          else "resume_rename" if repair else None),
         "requirement_id": state["requirement_id"],
         "zentao_id": state["zentao_id"],
         "requirement_title": state["requirement_title"],
@@ -570,20 +652,25 @@ def cmd_inspect(workspace_path, configured_root_fn, plain_fn):
         "design_snapshot_current": snap_current,
         "in_flight": in_flight,
         "in_flight_unclosed": bool(in_flight),
-        "side_effect_unknown": side_effect_unknown,
+        "side_effect_unknown": side_effect_unknown or bool(state["pending_verification"]),
+        "pending_verification": state["pending_verification"],
+        "last_verification": state.get("last_verification"),
         "agent_sessions": {k: v.get("task_id") for k, v in state["agent_sessions"].items()},
         "artifacts": state["artifacts"],
         "repo_state": state["repo_state"],
         "delivery_state": state["delivery_state"],
         "rework_counts": state["rework_counts"],
+        "open_findings": state["open_findings"],
+        "delivery_epoch": state["delivery_epoch"],
         "pending_questions": state["pending_questions"],
         "requirement_context": {
             "open_questions": req.get("open_questions", []),
             "read_limits": req.get("read_limits", []),
             "answers": state.get("answers", []),
         } if req and not req.get("invalidated") else None,
-        "current_review_reports": [r["report_path"] for r in review.get("reports", [])]
+        "current_review_reports": [r["report_path"] for r in review.get("reports", []) if not r.get("invalidated")]
                                   if not review.get("invalidated") else [],
+        "review_blockers": review.get("review_blockers", []) if not review.get("invalidated") else [],
         "last_error": state["last_error"],
         "next_action": state["next_action"],
         "log_sync": log_sync,
@@ -591,31 +678,214 @@ def cmd_inspect(workspace_path, configured_root_fn, plain_fn):
     }
 
 
+def check_development_evidence(name, group, key, allowed_skips=()):
+    item = group.get(key)
+    ensure(isinstance(item, dict), f"{name} 缺少验证或自检项：{key}")
+    if item.get("status") in allowed_skips:
+        reason = item.get("reason")
+        ensure(isinstance(reason, str) and reason.strip(), f"{name} 未执行 {key} 须说明原因")
+        return
+    ensure(item.get("status") == "passed", f"{name} 验证或自检未通过：{key}")
+    evidence = item.get("evidence")
+    ensure(isinstance(evidence, str) and evidence.strip(), f"{name} 缺少检查依据：{key}")
+
+
+def verify_development_ready(state):
+    """登记和派评审使用同一门禁，旧 v2 的就绪标记不能替代逐仓证据。"""
+    targets = state["design_snapshot"]["repositories"]
+    changed = False
+    for target in targets:
+        name = target["name"]
+        repo = state["repo_state"].get(name, {})
+        ensure(repo.get("dev_status") == "completed" and repo.get("dev_blockers") == [],
+               f"{name} 未完成或存在阻塞")
+        ensure(repo.get("current_branch") == target["development_branch"]
+               and repo.get("development_branch") == target["development_branch"]
+               and isinstance(repo.get("path"), str) and Path(repo["path"]) == Path(target["path"]),
+               f"{name} 仓库路径或开发分支与设计不符")
+        ensure(isinstance(repo.get("changed"), bool) and isinstance(repo.get("changed_this_round"), bool),
+               f"{name} 缺少布尔类型的变更标记")
+        changed |= repo["changed"]
+        validation = repo.get("validation")
+        checks = repo.get("self_review")
+        ensure(isinstance(validation, dict) and isinstance(checks, dict), f"{name} 缺少验证或自检记录")
+        check_development_evidence(name, validation, "static_check")
+        for key in ("compilation", "unit_test"):
+            check_development_evidence(name, validation, key, ("not_run", "not_applicable"))
+        for key in ("requirement_coverage", "design_consistency", "code_quality"):
+            check_development_evidence(name, checks, key)
+        check_development_evidence(name, checks, "security", ("not_applicable",))
+    ensure(changed, "全部仓库均无实际变更，不能进入代码评审")
+
+
+def repair_targets(state, agent, scope, override=None):
+    targets = []
+    approved = override.get("finding_key") if override else None
+    if override:
+        instruction = override.get("instruction")
+        ensure(isinstance(approved, str) and isinstance(instruction, str)
+               and instruction.strip() == f"授权 {approved} 再修复一次",
+               "须明确逐项授权本次返工，不接受通用继续指令")
+    for key, issue in state["open_findings"].items():
+        if issue["owner"] != agent:
+            continue
+        if agent == "devflow-development" and scope and issue["scope"] not in scope:
+            continue
+        if override and key != approved:
+            continue
+        ensure(not issue["auto_retry_blocked"] or key == approved, f"{key} 已停止自动返工，须另行明确处理决定")
+        targets.append(key)
+    if override:
+        ensure(approved in targets and state["open_findings"][approved]["auto_retry_blocked"],
+               "授权对象未阻断或不属于本次派发")
+        if agent == "devflow-development":
+            ensure(scope == [state["open_findings"][approved]["scope"]], "单次开发返工仅允许授权对象所在仓库")
+    return targets
+
+
+def update_findings(state, findings, reports, passed, status):
+    opened, counts = state["open_findings"], state["rework_counts"]
+    reviewed = {"sql" if r["type"] == "sql" else r["repository_name"]
+                for r in reports if not r.get("reused")}
+    reported = {}
+    for f in findings:
+        ensure(isinstance(f, dict), "问题须为对象")
+        if f.get("severity") == "Minor" and f.get("state") != "needs_decision":
+            continue
+        scope, cause = f.get("scope"), f.get("root_cause_id")
+        ensure(all(isinstance(s, str) and s.strip() and "::" not in s for s in (scope, cause)),
+               "缺少稳定的 scope / root_cause_id")
+        key = f"{scope}::{cause}"
+        ensure(scope in state["repo_state"] or (scope == "sql" and state["change_type"] in ("mixed", "sql_only")),
+               "问题范围不属于本轮设计")
+        ensure(f.get("state") in ("new", "unresolved", "resolved", "needs_decision"), "问题状态无效")
+        ensure(key not in reported or reported[key]["state"] == f["state"], "同根因状态冲突")
+        reported[key] = f
+        if f["state"] == "resolved":
+            ensure(key in opened and scope in reviewed and isinstance(f.get("evidence"), str)
+                   and f["evidence"].strip(), f"{key} 缺少原问题、复评报告或解决依据")
+            continue
+        default_owner = "devflow-design" if scope == "sql" else "devflow-development"
+        owner = "user" if f["state"] == "needs_decision" else f.get("owner") or default_owner
+        ensure(owner in ("devflow-development", "devflow-design", "user"), "问题责任角色无效")
+        ensure(scope != "sql" or owner != "devflow-development", "独立 SQL 问题须退回设计")
+        issue = opened.setdefault(key, dict(scope=scope, owner=owner, root_cause_id=cause,
+            severity=f.get("severity"), failed_rework_count=counts.get(key, 0), repair_execution_id=None,
+            last_counted_repair_id=None, auto_retry_blocked=False))
+        issue.update(state=f["state"], title=sanitize_text(f.get("title")),
+                     evidence=sanitize_text(f.get("evidence")))
+        if f.get("stop_auto_retry") is True:
+            issue["auto_retry_blocked"] = True
+    for key, issue in list(opened.items()):
+        if reported.get(key, {}).get("state") == "resolved":
+            del opened[key]
+            counts.pop(key, None)
+            continue
+        ensure(not passed, f"未明确关闭旧问题或仍有阻塞：{key}")
+        repair = issue["repair_execution_id"]
+        if (repair and repair != issue["last_counted_repair_id"] and issue["scope"] in reviewed
+                and status in ("changes_requested", "design_revision_required", "waiting_user")):
+            issue["failed_rework_count"] += 1
+            issue["last_counted_repair_id"] = repair
+        counts[key] = issue["failed_rework_count"]
+        if counts[key] >= 2:
+            issue["auto_retry_blocked"] = True
+    return {key for key, item in opened.items() if item["auto_retry_blocked"]}
+
+
+def reset_delivery(state, affected):
+    state["delivery_epoch"] += 1
+    epoch = state["delivery_epoch"]
+    old = state["delivery_state"]
+    state["delivery_state"] = dict(epoch=epoch, api_docs_status="not_requested", api_merge=None,
+        last_api_output_sha256=old.get("last_api_output_sha256"), collect_status="not_requested",
+        open_blockers={k: v for k, v in old["open_blockers"].items()
+                       if k.partition("::")[2] in state["repo_state"] and k.partition("::")[2] not in affected})
+    state["artifacts"]["api_document"] = None
+    if state["results"].get("delivery"):
+        state["results"]["delivery"]["invalidated"] = True
+    for name, repo in state["repo_state"].items():
+        if name in affected:
+            clear_git(repo)
+        repo["delivery_epoch"] = epoch
+
+
+def clear_git(repo):
+    for key in ("commit_status", "commit_hash", "push_status", "pushed_head", "retry_from",
+                "remote", "remote_branch", "commit_message"):
+        repo.pop(key, None)
+
+
+def git_dispatch(state, actions, scope, payload):
+    requested = set(actions) & {"commit", "push"}
+    mode = payload.get("push_mode")
+    ensure("push" in requested or mode is None, "非推送动作禁止指定 push_mode")
+    if not requested:
+        return {}
+    auth = payload.get("authorization")
+    ensure(isinstance(auth, dict) and isinstance(auth.get("instruction"), str) and auth["instruction"].strip(),
+           "Git 操作须本轮明确授权", error_code="PRECONDITION_FAILED")
+    ensure(scope and auth.get("scope") == scope and isinstance(auth.get("actions"), list)
+           and len(auth["actions"]) == len(requested)
+           and all(isinstance(a, str) for a in auth["actions"]) and set(auth["actions"]) == requested,
+           "授权动作及明确仓库范围须与本轮一致")
+    if "push" in requested:
+        ensure(mode == "after_commit" if "commit" in requested else mode in ("retry_recorded", "existing_local_head"),
+               "推送模式与请求动作不符")
+    targets = {}
+    designed = {r["name"] for r in state["design_snapshot"]["repositories"]}
+    for name in scope:
+        repo = state["repo_state"].get(name, {})
+        ensure(name in designed and repo.get("changed") is True and repo.get("delivery_epoch") == state["delivery_epoch"]
+               and repo["development_branch"].startswith(("story_", "bugfix_")), "无效的 Git 交付目标：" + name)
+        ensure(repo.get("push_status") not in ("completed", "no_changes"), "不得重复交付已送达仓库")
+        head = local_head(repo)
+        if "commit" in requested:
+            ensure(repo.get("commit_status") != "completed" and not repo.get("commit_hash"),
+                   "仓库已登记提交，只可重试推送")
+        elif "push" in requested:
+            if mode == "retry_recorded":
+                ensure(head == repo.get("commit_hash"), "缺少已登记提交或本地 HEAD 已变化")
+            else:
+                ensure(not repo.get("commit_hash") and not repo.get("retry_from"), "已有登记目标，不能改推其他提交")
+            targets[name] = head
+    return targets
+
+
 def cmd_dispatch(workspace_path, configured_root_fn, plain_fn):
     payload = read_stdin_json()
+    ensure("force_recover" not in payload and "allow_existing_head" not in payload, "不支持旧版跳过检查参数")
     ws_root, task_dir, state_path = resolve_task_dir(workspace_path, configured_root_fn, plain_fn)
     probe = load_state(state_path)
     with acquire_lock(ws_root, probe["requirement_id"], plain_fn):
         state = load_state(state_path)
-        replayed = check_idempotency(state, payload.get("idempotency_key"), payload)
+        replayed = check_transition(state, "dispatch", payload.get("idempotency_key"), payload)
         if replayed is not None:
             return replayed
         log_repaired = maybe_auto_repair_log(task_dir, state, plain_fn)
-        expected = payload.get("expected_revision")
-        ensure(expected == state["revision"],
-               f"版本冲突：预期 {expected}，实际 {state['revision']}",
-               code=3, error_code="REVISION_CONFLICT")
-        if state.get("in_flight") and not payload.get("force_recover"):
+        if state.get("in_flight"):
             raise StateError("当前存在未关闭的在途派发 in_flight，请先核实或记录结果",
                              code=2, error_code="PRECONDITION_FAILED")
         agent = payload.get("agent")
-        ensure(agent in ALLOWED_AGENTS, f"未知角色：{agent}")
+        ensure(isinstance(agent, str) and agent in ROLE_STATUSES, f"未知角色：{agent}")
+        ensure(not task_dir.name.startswith(".pending-") or agent == "devflow-requirement",
+               "临时目录必须先完成需求定名")
         stage_from = state["current_stage"]
         notes = []
-        if payload.get("user_event"):
-            notes.append(apply_user_event(task_dir, state, payload["user_event"], plain_fn))
+        event = payload.get("user_event") or {}
+        ensure(isinstance(event, dict), "user_event 必须为对象")
+        override = event if event.get("type") == "authorize_rework" else None
+        if override:
+            ensure(agent in ("devflow-development", "devflow-design"), "单次返工授权仅适用于修复角色")
+            notes.append(sanitize_text(event.get("instruction")))
+        elif event:
+            notes.append(apply_user_event(task_dir, state, event, plain_fn))
         actions = payload.get("actions") or ([payload["action"]] if payload.get("action") else [])
-        scope = payload.get("scope") or []
+        scope = payload.get("scope", [])
+        ensure(isinstance(scope, list) and all(isinstance(n, str) and n.strip() for n in scope)
+               and len(set(scope)) == len(scope), "范围须为不重复的名称数组")
+        repairs = repair_targets(state, agent, scope, override) if agent in ("devflow-development", "devflow-design") else []
+        push_targets = {}
 
         # 阶段前置门禁
         if agent == "devflow-development":
@@ -623,35 +893,48 @@ def cmd_dispatch(workspace_path, configured_root_fn, plain_fn):
             ensure(state["change_type"] in ("code", "mixed"),
                    f"当前 change_type={state['change_type']} 不允许派发开发角色",
                    code=2, error_code="PRECONDITION_FAILED")
+            affected = set(scope or state["repo_state"])
+            ensure(affected <= state["repo_state"].keys(), "开发仓库超出设计范围")
+            previous = state["results"].get("review")
+            # 复评中断会同时作废 review / delivery 摘要，但不会清除实际交付记录。
+            delivery = state["delivery_state"]
+            if ((previous and previous.get("review_passed") and not previous.get("invalidated"))
+                    or delivery.get("api_docs_status", "not_requested") != "not_requested"
+                    or delivery.get("collect_status", "not_requested") != "not_requested"
+                    or delivery.get("api_merge") or state["artifacts"].get("api_document")
+                    or any(state["repo_state"][name].get(key) for name in affected
+                           for key in ("commit_status", "commit_hash", "push_status", "pushed_head"))):
+                reset_delivery(state, affected)
+            if previous and not previous.get("invalidated"):
+                previous["review_passed"] = False
+                for report in previous["reports"]:
+                    if report.get("repository_name") in affected:
+                        report["invalidated"] = True
+            if state["results"].get("development"):
+                state["results"]["development"]["invalidated"] = True
         elif agent == "devflow-code-review":
             verify_design_confirmed_live(task_dir, state, plain_fn)
+            if state["delivery_state"].get("epoch") != state["delivery_epoch"]:
+                # 旧 v2 任务只在实际重评时重建交付资格，不从缺省字段推断已交付。
+                reset_delivery(state, set(state["repo_state"]))
             if state["change_type"] in ("code", "mixed"):
                 dev_res = state["results"].get("development") or {}
-                ensure(dev_res.get("ready_for_review") is True and not dev_res.get("invalidated"),
+                ensure(dev_res.get("status") == "completed" and dev_res.get("ready_for_review") is True
+                       and not dev_res.get("invalidated"),
                        "代码开发尚未全部就绪，禁止进入评审", code=2, error_code="PRECONDITION_FAILED")
+                verify_development_ready(state)
         elif agent == "devflow-delivery":
             ensure(isinstance(actions, list) and actions, "派发交付角色必须显式指定 actions")
-            ensure(set(actions) <= {"api_docs", "collect", "commit", "push"}, f"非法交付动作：{actions}")
+            ensure(all(isinstance(a, str) for a in actions) and len(set(actions)) == len(actions)
+                   and set(actions) <= {"api_docs", "collect", "commit", "push"}, f"非法交付动作：{actions}")
             rev_res = state["results"].get("review") or {}
             ensure(rev_res.get("review_passed") is True and not rev_res.get("invalidated"),
                    "评审尚未有效通过，禁止进入交付", code=2, error_code="PRECONDITION_FAILED")
-            git_actions = [a for a in actions if a in ("commit", "push")]
-            if git_actions:
-                ensure(state["change_type"] in ("code", "mixed"),
-                       "纯 SQL 任务不允许执行 Git 交付动作", code=2, error_code="PRECONDITION_FAILED")
-                auth = payload.get("authorization")
-                ensure(isinstance(auth, dict) and sanitize_text(auth.get("instruction")),
-                       "Git 提交或推送必须提供本轮开发者明确授权原文", code=2, error_code="PRECONDITION_FAILED")
-                auth_actions = set(auth.get("actions") or [])
-                ensure(set(git_actions) <= auth_actions,
-                       f"本轮授权动作 {sorted(auth_actions)} 未覆盖请求的 {git_actions}",
-                       code=2, error_code="PRECONDITION_FAILED")
-                if git_actions == ["push"] and scope:
-                    for repo_name in scope:
-                        rs = state["repo_state"].get(repo_name) or {}
-                        ensure(bool(rs.get("commit_hash")) or payload.get("allow_existing_head"),
-                               f"仓库 {repo_name} 尚无已记录的 commit_hash，请先核实本地提交",
-                               code=2, error_code="PRECONDITION_FAILED")
+            verify_design_confirmed_live(task_dir, state, plain_fn)
+            ensure(rev_res.get("design_version") == state["design_version"]
+                   and rev_res.get("delivery_epoch") == state["delivery_epoch"] and not state["open_findings"],
+                   "缺少本轮有效评审，请重新评审")
+            push_targets = git_dispatch(state, actions, scope, payload)
 
         next_rev = state["revision"] + 1
         exec_id = f"exec-{next_rev:04d}-{agent}"
@@ -669,6 +952,10 @@ def cmd_dispatch(workspace_path, configured_root_fn, plain_fn):
             "action": payload.get("action") or (actions[0] if actions else "run"),
             "actions": actions,
             "scope": scope,
+            "repair_targets": repairs,
+            "rework_authorization": override,
+            "push_mode": payload.get("push_mode"),
+            "push_targets": push_targets,
             "authorization": payload.get("authorization"),
             "started_at": now_iso(),
             "idempotency_key": payload.get("idempotency_key"),
@@ -682,6 +969,8 @@ def cmd_dispatch(workspace_path, configured_root_fn, plain_fn):
             "status": state["status"],
             "execution_id": exec_id,
             "trusted_task_id": trusted_id,
+            "open_findings": state["open_findings"],
+            "push_targets": push_targets,
             "design_confirmed": bool((state["confirmations"].get("design") or {}).get("confirmed")
                                      and (state["confirmations"].get("design") or {}).get("valid")),
             "log_repaired": log_repaired,
@@ -715,24 +1004,239 @@ def _update_session(state, agent, outer_task_id):
     return action
 
 
-def _finalize_pending_dir(task_dir, state, title, plain_fn):
-    req_id = state["requirement_id"]
-    if task_dir.name != f".pending-{req_id}" or not title:
-        return task_dir, False
-    allowed = {STATE_FILE, "logs", "01-requirement", ".DS_Store"}
+TITLE_QUESTION = "请提供本需求的正式标题以便为临时目录定名"
+
+
+def move_task_dir(source, target):
+    # POSIX rename 默认可覆盖空目录，不能只靠事前 exists 检查。
+    if os.name == "nt":
+        return source.rename(target)
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    src, dst = os.fsencode(source), os.fsencode(target)
+    if sys.platform == "darwin":
+        rc = libc.renamex_np(src, dst, 4)  # RENAME_EXCL
+    elif hasattr(libc, "renameat2"):
+        rc = libc.renameat2(-100, src, -100, dst, 1)  # AT_FDCWD / RENAME_NOREPLACE
+    else:
+        raise StateError("系统不支持禁止覆盖的目录改名")
+    if rc:
+        raise OSError(ctypes.get_errno(), "定名失败，保留原任务和定名意图")
+
+
+def prepare_rename(task_dir, state, title, plain_fn, *, automatic=False):
+    rid = state["requirement_id"]
+    ensure(task_dir.name == f".pending-{rid}" and Path(state["workspace"]) == task_dir,
+           "仅允许给对应临时目录定名")
+    ensure(isinstance(title, str), "标题必须是字符串")
+    target = task_dir.with_name(f"{rid}-{sanitize_title(title)}")
+    previous = state["pending_rename"]
+    if previous:
+        ensure(previous["source"] == str(task_dir) and Path(previous["target"]).parent == task_dir.parent
+               and Path(previous["target"]).exists(), "只能在原目标冲突时重设标题")
+    # 自动定名时必须先保存真实提取回执；人工补标题时则可提前拒绝冲突。
+    if not automatic:
+        ensure(not plain_fn(target).exists(), "新目标已被占用", code=5, error_code="STATE_LOG_CONFLICT")
+    state["pending_rename"] = dict(requirement_id=rid, source=str(task_dir), target=str(target),
+                                   title=title, prepared_revision=state["revision"] + 1)
+    commit_state(task_dir, task_dir / STATE_FILE, state, stage_from=state["current_stage"],
+                 event="prepare_rename", reason="已保存提取结果与定名意图", scope=[rid],
+                 next_action="继续定名 resume_rename", plain_fn=plain_fn)
+
+
+def resume_rename(task_dir, state, plain_fn):
+    rid = state["requirement_id"]
+    intent = state["pending_rename"]
+    source = task_dir.parent / f".pending-{rid}"
+    ensure(intent and intent["requirement_id"] == rid and intent["prepared_revision"] == state["revision"]
+           and Path(intent["source"]) == source == Path(state["workspace"]),
+           "定名意图与任务不符", code=5, error_code="STATE_LOG_CONFLICT")
+    target = task_dir.parent / f"{rid}-{sanitize_title(intent['title'])}"
+    ensure(Path(intent["target"]) == target and task_dir in (source, target)
+           and plain_fn(source).exists() != plain_fn(target).exists(),
+           "定名目录冲突，原目录仍在时可使用 set_requirement_title 更换标题", code=5,
+           error_code="STATE_LOG_CONFLICT")
+    allowed = {STATE_FILE, "logs", "01-requirement", "02-design", "03-review", "04-delivery", ".DS_Store"}
     actual = {p.name for p in task_dir.iterdir() if not p.name.startswith(".task.json.")}
     ensure(actual <= allowed, f"临时目录含其他阶段或未知内容，停止定名：{sorted(actual - allowed)}")
     for item in task_dir.rglob("*"):
         plain_fn(item)
-    label = sanitize_title(title)
-    target = task_dir.with_name(f"{req_id}-{label}")
-    ensure(not plain_fn(target).exists(), f"正式目录已存在，禁止覆盖：{target}")
-    old_str = str(task_dir.resolve())
-    task_dir.rename(target)
-    new_str = str(target.resolve())
-    for key in ("workspace", "agent_sessions", "artifacts", "results"):
-        state[key] = rewrite_paths(state[key], old_str, new_str)
-    return target, True
+    old, new = str(source), str(target)
+    artifacts = state["artifacts"]
+    for key, subdir in (("requirement_document", "01-requirement"), ("design_document", "02-design"),
+                        ("sql_files", "02-design"), ("review_reports", "03-review"), ("api_document", "04-delivery")):
+        paths = artifacts.get(key)
+        if key == "requirement_document" or paths:
+            for raw in paths if isinstance(paths, list) else [paths]:
+                check_file_in_subdir(task_dir, rewrite_paths(raw, old, str(task_dir)), subdir, plain_fn, key)
+    state["workspace"] = new
+    state["artifacts"] = rewrite_paths(artifacts, old, new)
+    for session in state["agent_sessions"].values():
+        session["workspace"] = new
+    for result in state["results"].values():
+        for key in ("document", "reports", "attachments", "sql_files"):
+            if key in result:
+                result[key] = rewrite_paths(result[key], old, new)
+    if state.get("design_snapshot"):
+        snap = state["design_snapshot"]
+        snap["sql_files"] = rewrite_paths(snap.get("sql_files", []), old, new)
+    if task_dir == source:
+        move_task_dir(source, target)
+    state["pending_rename"] = None
+    state["requirement_title"] = intent["title"]
+    state["pending_questions"] = [q for q in state["pending_questions"] if q != TITLE_QUESTION]
+    if state["current_stage"] == "REQUIREMENT_RUNNING":
+        state["status"] = "waiting_user" if state["pending_questions"] else "active"
+    return target
+
+
+def repo_read(repo, *args):
+    path = Path(repo["path"])
+    ensure(path.is_absolute() and path.is_dir() and not path.is_symlink(), "评审仓库目录不可用")
+    try:
+        proc = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
+                              cwd=path, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=10)
+    except subprocess.TimeoutExpired as exc:
+        raise StateError("本地 Git 核对超时") from exc
+    ensure(proc.returncode == 0, "本地 Git 核对失败，请检查仓库、基线和分支")
+    return proc.stdout
+
+
+def local_head(repo):
+    root = os.fsdecode(repo_read(repo, "rev-parse", "--show-toplevel").rstrip(b"\r\n"))
+    ensure(Path(root).resolve() == Path(repo["path"]).resolve(), "Git 根目录不符")
+    branch = repo_read(repo, "branch", "--show-current").decode().strip()
+    ensure(branch and branch == repo["development_branch"], "开发分支不符")
+    head = repo_read(repo, "rev-parse", "--verify", "HEAD").decode().strip()
+    ensure(re.fullmatch("[0-9a-f]{40}", head), "HEAD 不是完整 SHA")
+    return head
+
+
+def code_fingerprint(repo, plain_fn):
+    head = local_head(repo)
+    base = repo.get("base_branch") or "origin/master"
+    ensure(isinstance(base, str) and not base.startswith("-"), "基线无效")
+    ancestor = repo_read(repo, "merge-base", head, base).decode().strip()
+    diff = ("diff", "--no-ext-diff", "--no-textconv", "--binary", "--no-renames")
+    changes = repo_read(repo, *diff, ancestor, "--")
+    staged = repo_read(repo, *diff, "--cached", ancestor, "--")
+    extra = {}
+    for raw in repo_read(repo, "ls-files", "--others", "--exclude-standard", "-z").split(b"\0"):
+        if raw:
+            file = plain_fn(Path(repo["path"]) / os.fsdecode(raw))
+            ensure(file.resolve().is_relative_to(Path(repo["path"]).resolve()) and file.is_file(),
+                   "未跟踪文件归属不符")
+            extra[os.fsdecode(raw)] = sha256(file.read_bytes()).hexdigest()
+    return payload_digest([repo["path"], base, ancestor, head, sha256(changes).hexdigest(),
+                           sha256(staged).hexdigest(), extra])
+
+
+def report_context(state, kind, name, plain_fn):
+    task = Path(state["workspace"])
+    verify_design_confirmed_live(task, state, plain_fn)
+    branch, files = None, []
+    if kind == "sql":
+        ensure(name is None and state["change_type"] in ("mixed", "sql_only"), "SQL 报告不在评审范围")
+        files = [{"name": k, "sha256": v} for k, v in sorted(state["design_snapshot"]["files"].items())
+                 if k.endswith(".sql")]
+        ensure(files, "缺少有效 SQL")
+        fingerprint = payload_digest(files)
+    else:
+        ensure(kind == "code" and isinstance(name, str) and state["repo_state"].get(name, {}).get("changed") is True,
+               "代码报告对象不符")
+        repo = state["repo_state"][name]
+        branch = repo["development_branch"]
+        fingerprint = code_fingerprint(repo, plain_fn)
+    return dict(requirement_id=state["requirement_id"], execution_id=state["in_flight"]["execution_id"],
+                design_version=state["design_version"], report_type=kind, repository_name=name,
+                development_branch=branch, sql_files=files, input_fingerprint=fingerprint)
+
+
+class ReportMeta(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.blocks = []
+        self.active = False
+
+    def handle_starttag(self, tag, attrs):
+        if ("id", "devflow-report-meta") in attrs:
+            ensure(tag == "script" and ("type", "application/json") in attrs, "报告元数据标签异常")
+            self.active = True
+            self.blocks.append("")
+
+    def handle_data(self, data):
+        if self.active:
+            self.blocks[-1] += data
+
+    def handle_endtag(self, tag):
+        if tag == "script":
+            self.active = False
+
+
+def report_proof(path):
+    raw = path.read_bytes()
+    parser = ReportMeta()
+    parser.feed(raw.decode("utf-8"))
+    parser.close()
+    ensure(len(parser.blocks) == 1 and not parser.active, "HTML 须包含唯一完整的报告元数据")
+    meta = json.loads(parser.blocks[0])
+    ensure(isinstance(meta, dict) and isinstance(meta.get("counts"), dict), "报告元数据无效")
+    return dict(meta=meta, report_path=str(path), sha256=sha256(raw).hexdigest())
+
+
+def receipt_path(task, execution, plain_fn):
+    ensure(re.fullmatch(r"exec-[0-9]+-devflow-code-review", execution), "报告执行标识无效")
+    folder = plain_fn(plain_fn(task / "03-review") / ".receipts")
+    return plain_fn(folder / (execution + ".jsonl"))
+
+
+def append_receipt(task, path, context, plain_fn):
+    ensure(path.parent == task / "03-review" and path.suffix == ".html", "渲染结果路径不符")
+    proof = report_proof(plain_fn(path))
+    ensure(all(proof["meta"].get(k) == v for k, v in context.items()), "报告与受管上下文不一致")
+    receipt = receipt_path(task, context["execution_id"], plain_fn)
+    receipt.parent.mkdir(exist_ok=True)
+    with receipt.open("ab") as f:
+        f.write(json.dumps(proof, ensure_ascii=False).encode() + b"\n")
+        f.flush()
+        os.fsync(f.fileno())
+
+
+def verified_report(state, rep, path, plain_fn):
+    kind, name = rep.get("type"), rep.get("repository_name")
+    context = report_context(state, kind, name, plain_fn)
+    proof = report_proof(path)
+    meta = proof["meta"]
+    reused = rep.get("reused", False)
+    ensure(isinstance(reused, bool), "reused 必须为布尔值")
+    if reused:
+        previous = state["results"].get("review") or {}
+        old = next((r for r in previous.get("reports", []) if r.get("report_path") == str(path)), None)
+        ensure(old and old.get("passed") is True and old.get("sha256") == proof["sha256"]
+               and not old.get("invalidated") and not previous.get("invalidated"), "旧报告未通过、失效或已改变")
+        context["execution_id"] = old["execution_id"]
+    ensure(all(k in meta and meta[k] == v for k, v in context.items()), "报告执行、设计版本或实际输入已变化")
+    receipt = receipt_path(Path(state["workspace"]), context["execution_id"], plain_fn)
+    ensure(receipt.is_file(), "缺少评审凭据")
+    matches = []
+    for line in receipt.read_bytes().splitlines(keepends=True):
+        if not line.endswith(b"\n"):
+            continue
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        data = row.get("meta") if isinstance(row, dict) else None
+        if isinstance(data, dict) and (data.get("report_type"), data.get("repository_name")) == (kind, name):
+            matches.append(row)
+    ensure(matches and all(row == proof for row in matches), "评审凭据缺失、冲突或文件已改变")
+    for k in ("review_conclusion", "counts", "development_branch"):
+        ensure(k not in rep or rep[k] == meta[k], "报告回执与 HTML 不一致：" + k)
+    passed = meta["review_conclusion"] in ("评审通过", "评审通过，但存在建议修改项")
+    return dict(rep, report_path=str(path), passed=passed, sha256=proof["sha256"],
+                execution_id=meta["execution_id"], input_fingerprint=meta["input_fingerprint"],
+                review_conclusion=meta["review_conclusion"], counts=meta["counts"])
 
 
 def check_review_coverage(state, reports):
@@ -759,9 +1263,158 @@ def check_review_coverage(state, reports):
             all(old.get(k) == report.get(k) for k in ("type", "repository_name", "report_path"))
             for old in previous.get("reports", [])
         ), "沿用的报告必须属于上轮同一对象且尚未失效")
-        if report["type"] == "code":
-            ensure(not state["repo_state"][name].get("changed_this_round"),
-                   f"本轮修改的仓库不得沿用旧报告：{name}")
+        # 开发时已作废受影响的旧报告；补生成失败项时上次开发标记仍可能为真。
+        target = "sql" if report["type"] == "sql" else name
+        ensure(target not in state["in_flight"].get("scope", []), f"指定重评的对象不得沿用旧报告：{target}")
+
+
+def record_delivery(state, result, task_dir, plain_fn):
+    flight = state["in_flight"]
+    actions = flight["actions"]
+    ensure(result.get("actions") == actions, "回执动作与本轮派发不一致")
+    delivery = state["delivery_state"]
+    blockers = delivery["open_blockers"]
+    succeeded = {"completed", "no_changes"}
+    for action in ("api_docs", "collect"):
+        status = result.get(action + "_status")
+        if action not in actions:
+            ensure(status in (None, "not_requested"), "回执包含未派发的文档动作")
+            continue
+        if not status and result["status"] != "completed":
+            status = "failed"
+        ensure(status in ("completed", "failed", "blocked", "stopped")
+               or (action == "api_docs" and status == "not_applicable"), "文档动作状态无效")
+        ensure(result["status"] != "completed" or status in ("completed", "not_applicable"),
+               "未完成的文档动作不得宣称成功")
+        delivery[action + "_status"] = status
+        key = action + "::global"
+        if status in ("completed", "not_applicable"):
+            blockers.pop(key, None)
+        else:
+            blockers[key] = status
+        if action == "api_docs":
+            delivery["collect_status"] = "not_requested"
+            delivery["api_merge"] = None
+            state["artifacts"]["api_document"] = None
+            if status == "completed":
+                path = check_file_in_subdir(task_dir, (result.get("artifacts") or {}).get("api_document"),
+                                            "04-delivery", plain_fn, "前端接口文档合并件")
+                merge = result.get("api_merge")
+                ensure(Path(path) == task_dir / "04-delivery/接口文档.md" and isinstance(merge, dict)
+                       and merge.get("output_sha256") == sha256(Path(path).read_bytes()).hexdigest(),
+                       "接口文档路径或摘要不匹配")
+                state["artifacts"]["api_document"] = path
+                delivery.update(api_merge=merge, last_api_output_sha256=merge["output_sha256"])
+
+    git_actions = set(actions) & {"commit", "push"}
+    scope = set(flight["scope"]) if git_actions else set()
+    seen = set()
+    rows = result.get("repositories", [])
+    ensure(isinstance(rows, list), "仓库回执必须为数组")
+    for row in rows:
+        ensure(isinstance(row, dict) and isinstance(row.get("name"), str), "仓库回执缺少名称")
+        name = row.get("name")
+        ensure(name in scope and name not in seen, "Git 回执仓库越界或重复")
+        seen.add(name)
+        repo = state["repo_state"][name]
+        for action in ("commit", "push"):
+            status = row.get(action + "_status")
+            if action not in git_actions:
+                ensure(status in (None, "not_requested"), "回执声称执行未授权动作")
+                continue
+            status = status or "not_requested"
+            ensure(status in ("completed", "no_changes", "blocked", "failed", "stopped", "not_requested"),
+                   "Git 回执状态无效")
+            key = action + "::" + name
+            repo[action + "_status"] = status
+            if status not in succeeded:
+                ensure(result["status"] != "completed", "未完成的 Git 动作不得宣称成功")
+                blockers[key] = status
+                continue
+            blockers.pop(key, None)
+            if action == "commit" and status == "no_changes" and (
+                    "push" not in git_actions or not row.get("commit_hash")):
+                continue
+            head = row.get("commit_hash")
+            ensure(isinstance(head, str) and re.fullmatch("[0-9a-f]{40}", head), "须提供完整提交 SHA")
+            if action == "push":
+                ensure("commit" not in git_actions or row.get("commit_status") in succeeded, "提交未完成不能推送")
+                expected = head if "commit" in git_actions else flight.get("push_targets", {}).get(name)
+                ensure(row.get("pushed_head") == head and expected == head,
+                       "推送 SHA 与已核实目标不一致")
+                ensure(row.get("remote_branch") in (None, repo["development_branch"], "refs/heads/"+repo["development_branch"]),
+                       "推送分支与设计不符")
+                repo["pushed_head"] = head
+                repo["retry_from"] = None
+            if action == "push" or row.get("push_status") not in succeeded:
+                ensure(local_head(repo) == head, "回执与本地 HEAD 不符")
+            repo["commit_hash"] = head
+        for k in ("remote", "remote_branch", "retry_from", "commit_message"):
+            if row.get(k) is not None:
+                repo[k] = row[k]
+        if row.get("push_status") in ("failed", "blocked", "stopped"):
+            if name in flight.get("push_targets", {}):
+                repo["commit_hash"] = flight["push_targets"][name]
+            if not repo.get("commit_hash") and repo.get("retry_from") == "push":
+                repo["retry_from"] = None
+    ensure(seen == scope or result["status"] != "completed", "未覆盖全部授权仓库")
+    for name in scope - seen:
+        for action in git_actions:
+            blockers[action + "::" + name] = "未收到回执"
+    for item in result.get("blockers") or []:
+        ensure(isinstance(item, dict), "交付阻塞项须包含动作和对象")
+        action = item.get("action") or item.get("retry_from")
+        obj = item.get("object") if action in git_actions else "global"
+        ensure(action in actions and (action not in git_actions or obj in scope), "交付阻塞项归属不符")
+        blockers[action + "::" + obj] = sanitize_text(item.get("reason") or "blocked")
+    if result["status"] == "partial":
+        ensure(blockers, "部分交付必须说明尚未完成的动作")
+    state["results"]["delivery"] = dict(status=result["status"], actions=actions,
+        summary=sanitize_text(result.get("summary"), 500), blockers_count=len(blockers), invalidated=False)
+
+
+def evaluate_delivery_completion(state, task_dir, plain_fn):
+    delivery = state["delivery_state"]
+    review = state["results"].get("review") or {}
+    epoch = state["delivery_epoch"]
+    sql_only = state["change_type"] == "sql_only"
+    blockers = delivery["open_blockers"]
+    if (state["in_flight"] or state["pending_verification"] or state["open_findings"]
+            or review.get("review_passed") is not True or review.get("invalidated")
+            or review.get("design_version") != state["design_version"]
+            or review.get("delivery_epoch") != epoch or delivery.get("epoch") != epoch):
+        state["status"] = "blocked"
+        return "缺少有效评审或当前交付证据，请重新核实"
+    repos = [r for r in state["repo_state"].values() if r.get("changed") is True]
+    pending = not sql_only and (not repos or any(
+        r.get("delivery_epoch") != epoch or r.get("push_status") not in ("completed", "no_changes")
+        or not r.get("pushed_head") or r["pushed_head"] != r.get("commit_hash") for r in repos))
+    if pending or any(k.startswith(("commit::", "push::")) for k in blockers):
+        state.update(current_stage="WAITING_COMMIT", status="waiting_user")
+        return "仍有未交付仓库，等待新的明确 Git 授权"
+    state.update(current_stage="DELIVERY_RUNNING", status="blocked")
+    if not sql_only:
+        if delivery.get("api_docs_status") not in ("completed", "not_applicable") or "api_docs::global" in blockers:
+            return "仅恢复 api_docs 并重新 collect，不重复 Git"
+        if delivery["api_docs_status"] == "completed":
+            path = plain_fn(plain_fn(task_dir / "04-delivery") / "接口文档.md")
+            if not path.is_file() or sha256(path.read_bytes()).hexdigest() != (delivery.get("api_merge") or {}).get("output_sha256"):
+                return "api_docs 合并件缺失或已变化，禁止自动覆盖"
+    if blockers or delivery.get("collect_status") != "completed":
+        return "需要补齐 collect 及未解决的交付项，不重复 Git"
+    try:
+        verify_design_confirmed_live(task_dir, state, plain_fn)
+        for repo in repos:
+            if local_head(repo) != repo["pushed_head"]:
+                return "已交付仓库 HEAD 发生变化，请核实变更范围并重新评审"
+        for report in review["reports"]:
+            path = plain_fn(Path(report["report_path"]))
+            ensure(report.get("passed") and report.get("sha256") == sha256(path.read_bytes()).hexdigest(),
+                   "评审报告已失效")
+    except (OSError, ValueError, StateError):
+        return "仓库、设计、SQL 或报告缺失或已变更，请重新核实"
+    state.update(current_stage="COMPLETED", status="completed")
+    return "全部适用仓库及成果已交付"
 
 
 def cmd_record(workspace_path, configured_root_fn, plain_fn):
@@ -771,14 +1424,10 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
     with acquire_lock(ws_root, probe["requirement_id"], plain_fn):
         state = load_state(state_path)
         exec_id = payload.get("execution_id")
-        replayed = check_idempotency(state, exec_id, payload)
+        replayed = check_transition(state, "record", exec_id, payload)
         if replayed is not None:
             return replayed
         log_repaired = maybe_auto_repair_log(task_dir, state, plain_fn)
-        expected = payload.get("expected_revision")
-        ensure(expected == state["revision"],
-               f"版本冲突：预期 {expected}，实际 {state['revision']}",
-               code=3, error_code="REVISION_CONFLICT")
         in_flight = state.get("in_flight")
         ensure(isinstance(in_flight, dict), "当前没有在途派发 in_flight，不能调用 record",
                code=2, error_code="PRECONDITION_FAILED")
@@ -792,14 +1441,14 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                f"返回 requirement_id 不匹配：{result.get('requirement_id')} != {state['requirement_id']}")
 
         rstatus = result.get("status")
-        ensure(isinstance(rstatus, str) and rstatus.strip(), "缺少角色返回的 status，禁止试写")
-        if agent == "devflow-requirement":
-            ensure(rstatus in ("completed", "blocked", "failed", "stopped"), "无效的需求提取状态")
-            if rstatus == "completed":
-                for key in ("attachments", "open_questions", "read_limits"):
-                    ensure(isinstance(result.get(key), list), f"需求提取结果缺失或 {key} 不是数组")
-                ensure(not result.get("requirement_title") or isinstance(result["requirement_title"], str),
-                       "需求标题必须是字符串或 null")
+        ensure(isinstance(agent, str) and agent in ROLE_STATUSES
+               and isinstance(rstatus, str) and rstatus in ROLE_STATUSES[agent],
+               f"{agent} 返回非法 status：{rstatus}")
+        if agent == "devflow-requirement" and rstatus == "completed":
+            for key in ("attachments", "open_questions", "read_limits"):
+                ensure(isinstance(result.get(key), list), f"需求提取结果缺失或 {key} 不是数组")
+            ensure(not result.get("requirement_title") or isinstance(result["requirement_title"], str),
+                   "需求标题必须是字符串或 null")
         stage_from = state["current_stage"]
         session_action = _update_session(state, agent, payload.get("outer_task_id"))
         finalized = False
@@ -814,6 +1463,7 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                 if result.get("requirement_title"):
                     state["requirement_title"] = result["requirement_title"]
                 state["results"]["requirement"] = {
+                    "execution_id": exec_id,
                     "status": rstatus,
                     "summary": sanitize_text(result.get("summary"), 500),
                     "document": doc,
@@ -822,14 +1472,17 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                     "invalidated": False,
                 }
                 if task_dir.name == f".pending-{state['requirement_id']}":
-                    if state["requirement_title"]:
-                        task_dir, finalized = _finalize_pending_dir(task_dir, state, state["requirement_title"], plain_fn)
+                    if sanitize_title(state["requirement_title"], required=False):
+                        state["in_flight"] = None
+                        prepare_rename(task_dir, state, state["requirement_title"], plain_fn, automatic=True)
+                        task_dir = resume_rename(task_dir, state, plain_fn)
+                        finalized = True
                         state_path = task_dir / STATE_FILE
-                        state["status"] = "active"
                         next_action = "定名完成，自动派发 devflow-design"
                     else:
                         state["status"] = "waiting_user"
-                        state["pending_questions"] = ["请提供本需求的正式标题以便为临时目录定名"]
+                        if TITLE_QUESTION not in state["pending_questions"]:
+                            state["pending_questions"].append(TITLE_QUESTION)
                         next_action = "向开发者询问正式标题"
                 else:
                     state["status"] = "active"
@@ -870,8 +1523,10 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                 for key in ("development", "review", "delivery"):
                     if key in state["results"]:
                         state["results"][key]["invalidated"] = True
+                state["repo_state"] = {}
                 for r in repos:
                     name = r.get("name")
+                    ensure(name not in state["repo_state"], "设计仓库名称重复")
                     ensure(bool(name) and r.get("path") and r.get("development_branch"),
                            f"设计仓库项缺少必要字段：{r}")
                     existing = state["repo_state"].get(name, {})
@@ -882,6 +1537,7 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                         "development_branch": r["development_branch"],
                     })
                     state["repo_state"][name] = existing
+                reset_delivery(state, set(state["repo_state"]))
                 state["results"]["design"] = {
                     "status": rstatus,
                     "summary": sanitize_text(result.get("summary"), 500),
@@ -908,29 +1564,52 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
         elif agent == "devflow-development":
             if state["results"].get("review", {}).get("review_passed"):
                 state["results"]["review"]["invalidated"] = True
-            repos = result.get("repositories") or []
+            ready = result.get("ready_for_review", False)
+            ensure(isinstance(ready, bool), "ready_for_review 必须为布尔值")
+            ensure(ready == (rstatus == "completed"), "开发 completed 与 ready_for_review=true 必须一致")
+            repos = result.get("repositories", [])
+            ensure(isinstance(repos, list), "开发 repositories 必须为数组")
+            targets = {r["name"]: r for r in state["design_snapshot"]["repositories"]}
+            reported = set()
             for r in repos:
+                ensure(isinstance(r, dict), "开发仓库项必须为对象")
                 name = r.get("name")
-                if not name:
-                    continue
-                cur = state["repo_state"].get(name, {"name": name})
+                ensure(isinstance(name, str) and name in targets and name not in reported,
+                       f"仓库不在设计范围内或重复：{name}")
+                reported.add(name)
+                for flag in ("changed", "changed_this_round"):
+                    ensure(isinstance(r.get(flag), bool) or (not ready and r.get(flag) is None),
+                           f"{name} 的 {flag} 必须为布尔值")
+                if ready:
+                    ensure(isinstance(r.get("path"), str) and Path(r["path"]) == Path(targets[name]["path"])
+                           and r.get("development_branch") == targets[name]["development_branch"],
+                           f"{name} 回执路径或开发分支与设计不符")
+                ensure(name in state["repo_state"], f"缺少设计仓库状态：{name}")
+                cur = state["repo_state"][name]
+                if in_flight.get("scope") and name not in in_flight["scope"]:
+                    ensure(not r.get("changed_this_round") and r.get("changed") == cur.get("changed"),
+                           "不得改变本次开发范围以外的仓库或其变更标识")
+                if r.get("changed_this_round") is True:
+                    clear_git(cur)
+                    for old in state["results"].get("review", {}).get("reports", []):
+                        if old.get("repository_name") == name:
+                            old["invalidated"] = True
                 cur["dev_status"] = r.get("status")
                 cur["current_branch"] = r.get("current_branch")
-                cur["changed"] = bool(r.get("changed"))
-                cur["changed_this_round"] = bool(r.get("changed_this_round"))
+                cur["changed"] = r.get("changed")
+                cur["changed_this_round"] = r.get("changed_this_round")
                 cur["validation"] = r.get("validation")
                 cur["self_review"] = r.get("self_review")
-                cur["dev_blockers"] = r.get("blockers") or []
-                state["repo_state"][name] = cur
-            ready = bool(result.get("ready_for_review"))
+                cur["dev_blockers"] = r.get("blockers")
             if ready:
-                ensure(rstatus == "completed", "仅 status=completed 时允许 ready_for_review=true")
-                expected_repos = {r["name"] for r in (state.get("design_snapshot") or {}).get("repositories") or []}
-                reported_repos = {r.get("name") for r in repos if r.get("name")}
-                ensure(expected_repos <= reported_repos,
-                       f"开发结果缺少目标仓库：{sorted(expected_repos - reported_repos)}")
-                ensure(all(not (state["repo_state"][n].get("dev_blockers")) for n in expected_repos),
-                       "存在未决仓库阻塞，不能标记 ready_for_review")
+                differences = result.get("design_differences", [])
+                ensure(isinstance(differences, list) and all(
+                    isinstance(d, dict) and isinstance(d.get("description"), str)
+                    and d["description"].strip() and d.get("resolved") is True for d in differences
+                ), "设计差异未解决或格式不正确，不能进入评审")
+                ensure(len(reported) == len(state["design_snapshot"]["repositories"]),
+                       "开发结果必须逐一覆盖全部设计仓库")
+                verify_development_ready(state)
             state["results"]["development"] = {
                 "status": rstatus,
                 "summary": sanitize_text(result.get("summary"), 500),
@@ -940,6 +1619,10 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
             if rstatus == "completed" and ready:
                 state["status"] = "active"
                 next_action = "开发就绪，派发 devflow-code-review 独立评审"
+            elif rstatus == "skipped":
+                state["status"] = "blocked"
+                state["last_error"] = "开发角色返回 skipped，请核实设计类型与派发路由"
+                next_action = state["last_error"]
             elif rstatus == "design_revision_required":
                 state["status"] = "waiting_user"
                 state["last_error"] = sanitize_text(result.get("reason") or result.get("summary"), 300)
@@ -956,17 +1639,34 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
         elif agent == "devflow-code-review":
             reports = result.get("reports") or []
             findings = result.get("findings") or []
+            ensure(isinstance(reports, list) and isinstance(findings, list)
+                   and all(isinstance(f, dict) for f in findings), "评审报告、问题必须为对象数组")
             verified_reports = []
+            partial = rstatus in ("failed", "blocked", "stopped", "waiting_user")
+            blockers = result.get("blockers", [])
+            ensure(isinstance(blockers, list), "评审 blockers 必须为数组")
+            review_blockers = blockers.copy()
             for rep in reports:
-                rp = check_file_in_subdir(task_dir, rep.get("report_path"), "03-review", plain_fn, "评审 HTML 报告")
-                entry = dict(rep)
-                entry["report_path"] = rp
+                ensure(isinstance(rep, dict), "评审报告项必须为对象")
+                raw = rep.get("report_path")
+                if raw:
+                    ensure(isinstance(raw, str) and Path(raw).parent == task_dir / "03-review"
+                           and Path(raw).suffix.lower() == ".html", "报告须为本任务 03-review 下的 HTML")
+                    plain_fn(task_dir / "03-review")
+                    plain_fn(Path(raw))
+                if partial and (raw in (None, "") or (raw and (not Path(raw).is_file() or not Path(raw).stat().st_size))):
+                    review_blockers.append({"type": rep.get("type"), "repository_name": rep.get("repository_name"),
+                                            "reason": "未生成有效报告"})
+                    continue
+                rp = check_file_in_subdir(task_dir, raw, "03-review", plain_fn, "评审 HTML 报告")
+                entry = verified_report(state, rep, Path(rp), plain_fn)
                 verified_reports.append(entry)
             passed = result.get("review_passed") is True
             if passed:
                 ensure(rstatus == "completed", "仅 status=completed 时允许 review_passed=true")
                 ensure(not result.get("blockers"), "存在未解决的评审阻塞项，不能通过")
                 ensure(len(verified_reports) >= 1, "评审通过必须至少包含 1 份有效 HTML 报告")
+                ensure(all(r["passed"] for r in verified_reports), "存在未通过的单项报告")
                 has_blocking = any(
                     f.get("severity") in ("Blocker", "Major") and f.get("state") in ("new", "unresolved")
                     for f in findings
@@ -975,23 +1675,7 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                        "存在阻塞或待决定问题，禁止标记 review_passed=true")
                 check_review_coverage(state, verified_reports)
 
-            is_re_review = in_flight.get("action") == "re_review"
-            hit_limit = set()
-            counted = set()
-            for f in findings:
-                rc_id = f.get("root_cause_id")
-                fscope = f.get("scope") or "global"
-                if not rc_id:
-                    continue
-                key = f"{fscope}::{rc_id}"
-                if f.get("state") == "resolved":
-                    continue
-                if (is_re_review and key not in counted and f.get("state") == "unresolved"
-                        and f.get("severity") in ("Blocker", "Major")):
-                    counted.add(key)
-                    state["rework_counts"][key] = state["rework_counts"].get(key, 0) + 1
-                if state["rework_counts"].get(key, 0) >= 2 or f.get("stop_auto_retry") is True:
-                    hit_limit.add(key)
+            hit_limit = update_findings(state, findings, verified_reports, passed, rstatus)
 
             existing_paths = set(state["artifacts"]["review_reports"])
             for r in verified_reports:
@@ -1002,7 +1686,10 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                 "status": rstatus,
                 "summary": sanitize_text(result.get("summary"), 500),
                 "review_passed": passed,
+                "design_version": state["design_version"],
+                "delivery_epoch": state["delivery_epoch"],
                 "reports": verified_reports,
+                "review_blockers": review_blockers,
                 "findings_count": len(findings),
                 "invalidated": False,
             }
@@ -1010,7 +1697,7 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
             if passed:
                 state["status"] = "active"
                 next_action = "评审通过，自动派发 devflow-delivery 执行非 Git 交付"
-            elif rstatus == "design_revision_required":
+            elif rstatus == "design_revision_required" and not hit_limit:
                 state["status"] = "waiting_user"
                 next_action = "评审指出设计或 SQL 问题，立即退回 devflow-design 修订并重新核查"
             elif hit_limit or rstatus == "waiting_user":
@@ -1027,73 +1714,18 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                 next_action = f"评审状态 {rstatus}，保留现场并汇报"
 
         elif agent == "devflow-delivery":
-            req_actions = set(in_flight.get("actions") or result.get("actions") or [])
-            api_status = result.get("api_docs_status")
-            if "api_docs" in req_actions and api_status:
-                state["delivery_state"]["api_docs_status"] = api_status
-                if api_status == "completed":
-                    api_doc = check_file_in_subdir(task_dir, (result.get("artifacts") or {}).get("api_document"),
-                                                   "04-delivery", plain_fn, "前端接口文档合并件")
-                    api_merge = result.get("api_merge")
-                    ensure(isinstance(api_merge, dict) and api_merge.get("output_sha256"),
-                           "api_docs=completed 必须提供含 output_sha256 的 api_merge")
-                    actual_sha = sha256(Path(api_doc).read_bytes()).hexdigest()
-                    ensure(actual_sha == api_merge["output_sha256"],
-                           "04-delivery/接口文档.md 内容摘要与 api_merge.output_sha256 不一致")
-                    state["artifacts"]["api_document"] = api_doc
-                    state["delivery_state"]["api_merge"] = api_merge
-            if "collect" in req_actions and result.get("collect_status"):
-                state["delivery_state"]["collect_status"] = result["collect_status"]
+            record_delivery(state, result, task_dir, plain_fn)
+            state["in_flight"] = None
+            next_action = evaluate_delivery_completion(state, task_dir, plain_fn)
+            if rstatus in ("failed", "blocked", "stopped", "waiting_user"):
+                state.update(current_stage="DELIVERY_RUNNING", status=rstatus)
+                state["last_error"] = sanitize_text(result.get("reason") or result.get("summary"), 300)
 
-            for r in result.get("repositories") or []:
-                name = r.get("name")
-                if not name:
-                    continue
-                cur = state["repo_state"].get(name, {"name": name})
-                for k in ("remote", "remote_branch", "commit_message", "commit_hash",
-                          "commit_status", "push_status", "pushed_head", "retry_from"):
-                    if r.get(k) is not None:
-                        cur[k] = r[k]
-                state["repo_state"][name] = cur
-
-            blockers = result.get("blockers") or []
-            state["results"]["delivery"] = {
-                "status": rstatus,
-                "summary": sanitize_text(result.get("summary"), 500),
-                "actions": sorted(req_actions),
-                "blockers_count": len(blockers),
-                "invalidated": False,
-            }
-
-            if state["change_type"] == "sql_only":
-                if state["delivery_state"]["collect_status"] == "completed" and not blockers and rstatus == "completed":
-                    state["current_stage"] = "COMPLETED"
-                    state["status"] = "completed"
-                    next_action = "纯 SQL 需求成果汇总完成，流程结束"
-                else:
-                    state["status"] = rstatus if rstatus in ("blocked", "failed", "stopped") else "blocked"
-                    next_action = "纯 SQL 交付未完成，汇报阻塞项"
-            else:
-                expected_repos = [r["name"] for r in (state.get("design_snapshot") or {}).get("repositories") or []]
-                all_delivered = bool(expected_repos) and all(
-                    (state["repo_state"].get(n) or {}).get("push_status") in ("completed", "no_changes")
-                    or ((state["repo_state"].get(n) or {}).get("commit_status") == "no_changes"
-                        and (state["repo_state"].get(n) or {}).get("push_status") in (None, "not_requested", "no_changes"))
-                    for n in expected_repos
-                )
-                if all_delivered and not blockers and rstatus == "completed":
-                    state["current_stage"] = "COMPLETED"
-                    state["status"] = "completed"
-                    next_action = "全部仓库与成果已交付完成，流程结束"
-                elif rstatus in ("completed", "partial") or state["delivery_state"]["collect_status"] == "completed":
-                    state["current_stage"] = "WAITING_COMMIT"
-                    state["status"] = "waiting_user"
-                    next_action = "仍有待提交或待推送仓库，汇报进展并等待开发者明确 Git 指令"
-                else:
-                    state["status"] = rstatus if rstatus in ("blocked", "failed", "stopped", "waiting_user") else "blocked"
-                    state["last_error"] = sanitize_text(result.get("reason") or result.get("summary"), 300)
-                    next_action = f"交付状态 {rstatus}，保留已成功对象并汇报"
-
+        if agent in ("devflow-development", "devflow-design") and rstatus == "completed":
+            for key in in_flight.get("repair_targets", []):
+                issue = state["open_findings"][key]
+                if agent == "devflow-design" or state["repo_state"][issue["scope"]]["changed_this_round"]:
+                    issue["repair_execution_id"] = exec_id
         state["in_flight"] = None
         response = {
             "ok": True,
@@ -1118,24 +1750,225 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
         return response
 
 
-def cmd_user_event(workspace_path, configured_root_fn, plain_fn):
+def abort_in_flight(state, payload):
+    flight = state.get("in_flight")
+    ensure(flight and flight["execution_id"] == payload.get("execution_id"), "在途执行归属不符")
+    ensure(payload.get("session_closed") is True and isinstance(payload.get("reason"), str)
+           and payload["reason"].strip(), "须确认原会话已关闭或从未启动，并说明中断原因")
+    agent = flight["agent"]
+    eid = flight["execution_id"]
+    state["aborted_executions"].append(eid)
+    stages = ["requirement", "design", "development", "review", "delivery"]
+    index = stages.index("review" if agent == "devflow-code-review" else agent.removeprefix("devflow-"))
+    for key in stages[index:]:
+        if key in state["results"]:
+            state["results"][key]["invalidated"] = True
+    if index <= 1 and state["confirmations"].get("design"):
+        state["confirmations"]["design"]["valid"] = False
+    state["agent_sessions"].pop(agent, None)
+    state["in_flight"] = None
+    state["active_agent"] = None
+    state["status"] = "blocked"
+    state["pending_verification"] = {
+        "execution_id": eid, "agent": agent, "scope": flight.get("scope") or [],
+        "actions": flight.get("actions") or [flight.get("action") or "run"],
+        "reason": sanitize_text(payload["reason"]), "design_version": state["design_version"],
+    }
+    return "旧派发与授权已撤销，请独立调用 verify_pending 核实现场"
+
+
+def query_repo(repo, push, deadline):
+    """只查当前设计仓库；命令、目录和远端均不取自恢复事件。"""
+    path = Path(repo["path"])
+    branch = repo["development_branch"]
+    if not path.is_absolute() or not path.is_dir() or path.is_symlink():
+        return {"unverified": "仓库目录不可用或为链接"}
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
+           "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",
+           "GIT_ASKPASS": "", "GCM_INTERACTIVE": "Never"}
+
+    def git(*args):
+        remaining = deadline - time.monotonic()
+        ensure(remaining > 0, "核实已超时")
+        proc = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
+                              cwd=path, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=remaining, encoding="utf-8", errors="replace")
+        # --verify --quiet 对不存在的引用返回 1；其余命令错误仍按查询失败处理。
+        if args == ("rev-parse", "--verify", "--quiet", "HEAD") and proc.returncode == 1:
+            return ""
+        ensure(proc.returncode == 0, "Git 查询失败，请检查仓库、网络与只读权限")
+        return proc.stdout.strip()
+
+    # 查询失败才可重查。已经查明的不符不能靠重查修复，尤其是开发尚未建分支时。
+    if Path(git("rev-parse", "--show-toplevel")).resolve() != path.resolve():
+        return {"unverified": "仓库根目录与设计不符"}
+    head = git("rev-parse", "--verify", "--quiet", "HEAD")
+    if not re.fullmatch("[0-9a-f]{40}", head):
+        return {"unverified": "本地 HEAD 不存在或无效"}
+    current = git("rev-parse", "--abbrev-ref", "HEAD")
+    if current != branch or current == "HEAD":
+        return {"unverified": "当前分支与设计不一致或 HEAD 已分离", "current_branch": current}
+    result = {"local_head": head, "dirty": bool(git("status", "--porcelain=v1", "--untracked-files=normal"))}
+    if push:
+        remote = repo.get("remote")
+        ref = "refs/heads/" + branch
+        if not (isinstance(remote, str) and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", remote)
+                and repo.get("remote_branch") in (None, branch, ref)):
+            return {**result, "unverified": "原推送目标缺失或分支不一致，不查询猜测的远端"}
+        fetch_url = git("remote", "get-url", "--all", remote)
+        push_url = git("remote", "get-url", "--push", "--all", remote)
+        if not push_url or "\n" in push_url or fetch_url != push_url:
+            return {**result, "unverified": "远端读写地址不同或不唯一，不能认领送达"}
+        row = git("ls-remote", "--heads", "--refs", "--", remote, ref)
+        fields = row.split()
+        if row and not (len(fields) == 2 and fields[1] == ref and re.fullmatch("[0-9a-f]{40}", fields[0])):
+            return {**result, "unverified": "远端返回未能唯一对应目标分支"}
+        result["remote_head"] = fields[0] if fields else None
+        latest = git("rev-parse", "--verify", "--quiet", "HEAD")
+        if not latest:
+            return {**result, "unverified": "核实期间本地 HEAD 消失"}
+        current = git("rev-parse", "--abbrev-ref", "HEAD")
+        if latest != head or current != branch:
+            return {**result, "unverified": "核实期间本地分支或 HEAD 改变",
+                    "current_branch": current, "current_head": latest}
+    return result
+
+
+def inspect_interrupted(task_dir, state, plain_fn):
+    pending = state["pending_verification"]
+    agent, actions = pending["agent"], pending["actions"]
+    evidence = {}
+    folder = {"devflow-requirement": "01-requirement", "devflow-design": "02-design",
+              "devflow-code-review": "03-review", "devflow-delivery": "04-delivery"}.get(agent)
+    if folder:
+        directory = plain_fn(task_dir / folder)
+        # 仅记录现场，不能用文件存在推断阶段通过。
+        evidence["files"] = {p.name: sha256(p.read_bytes()).hexdigest()
+                             for p in directory.iterdir() if plain_fn(p).is_file()
+                             and p.suffix.lower() in (".md", ".sql", ".html")} if directory.is_dir() else {}
+    is_git = agent == "devflow-delivery" and bool(set(actions) & {"commit", "push"})
+    if not is_git and agent != "devflow-development":
+        return evidence
+    targets = {r["name"]: r for r in (state.get("design_snapshot") or {}).get("repositories", [])}
+    scope = pending["scope"] or ([] if is_git else list(targets))
+    if not (isinstance(scope, list) and scope and all(isinstance(n, str) and n in targets for n in scope)
+            and len(scope) == len(set(scope))):
+        return {**evidence, "unverified": "原仓库范围缺失或与设计不一致，不能推断"}
+    deadline = time.monotonic() + 28
+    if os.environ.get("DEVFLOW_TOOL_DEADLINE_MS"):
+        deadline = min(deadline, time.monotonic() + int(os.environ["DEVFLOW_TOOL_DEADLINE_MS"])/1000 - time.time() - 1)
+    evidence["repositories"] = {}
+    for name in scope:
+        repo = state["repo_state"].get(name, {})
+        try:
+            if not all(repo.get(k) == targets[name][k] for k in ("path", "development_branch")):
+                evidence["repositories"][name] = {"unverified": "原仓库与当前设计不符"}
+                continue
+            evidence["repositories"][name] = query_repo(repo, is_git and "push" in actions, deadline)
+        except (OSError, subprocess.TimeoutExpired, StateError) as exc:
+            evidence["repositories"][name] = {"error": str(exc) if isinstance(exc, StateError) else "Git 查询超时或不可用"}
+    return evidence
+
+
+def finish_verification(state, evidence):
+    pending = state["pending_verification"]
+    retry, uncertain = [], [evidence["unverified"]] if "unverified" in evidence else []
+    for name, observed in evidence.get("repositories", {}).items():
+        if observed.get("error"):
+            retry.append(name)
+            continue
+        if observed.get("unverified"):
+            uncertain.append(name)
+            continue
+        if pending["agent"] != "devflow-delivery":
+            continue
+        repo = state["repo_state"][name]
+        target = repo.get("commit_hash")
+        if not target or observed["local_head"] != target or observed["dirty"] or "commit" in pending["actions"]:
+            observed["result"] = "目标缺失、HEAD 漂移或有额外改动，不认领、不重试"
+            uncertain.append(name)
+        elif "push" in pending["actions"]:
+            if observed["remote_head"] == target:
+                repo.update(push_status="completed", pushed_head=target, retry_from=None)
+                state["delivery_state"]["open_blockers"].pop("push::" + name, None)
+                observed["result"] = "原提交已送达"
+            else:
+                repo.update(push_status="not_requested", pushed_head=None, retry_from="push")
+                observed["result"] = "远端不同，须重新授权并核对后才能推送"
+                uncertain.append(name)
+    previous = state.get("last_verification") or {}
+    if previous.get("execution_id") == pending["execution_id"] and "repositories" in evidence:
+        evidence["repositories"] = {**previous.get("repositories", {}), **evidence["repositories"]}
+    state["last_verification"] = {"execution_id": pending["execution_id"], **evidence}
+    if retry:
+        pending["scope"] = retry
+        pending["unverified"] = list(dict.fromkeys(pending.get("unverified", []) + uncertain))
+        state["status"] = "blocked"
+        return "查询未完成，保留待核实状态，可重新 verify_pending：" + "、".join(retry)
+    uncertain.extend(pending.get("unverified", []))
+    state["pending_verification"] = None
+    state["status"] = "waiting_user" if uncertain else "active"
+    if uncertain:
+        return "原授权失效，不认领未知提交或自动重试，请核对现场后给出新指令：" + "、".join(uncertain)
+    return "已核实现场，未推断阶段成功；只继续未完成项，Git 写入需新授权"
+
+
+def cmd_user_event(workspace_path, configured_root_fn, plain_fn, *, before_query=None):
     payload = read_stdin_json()
     ws_root, task_dir, state_path = resolve_task_dir(workspace_path, configured_root_fn, plain_fn)
     probe = load_state(state_path)
+    kind = payload.get("type")
+    if kind == "verify_pending":
+        ensure(set(payload) <= {"type", "execution_id", "expected_revision", "idempotency_key"},
+               "核实事件不接受命令、路径或外部结论")
+        with acquire_lock(ws_root, probe["requirement_id"], plain_fn):
+            snapshot = load_state(state_path)
+            replay = check_transition(snapshot, "user", payload.get("idempotency_key"), payload)
+            if replay is not None:
+                return replay
+            pending = snapshot["pending_verification"]
+            ensure(pending and pending["execution_id"] == payload.get("execution_id")
+                   and pending["design_version"] == snapshot["design_version"], "无对应待核实执行")
+        if before_query:
+            before_query()
+        evidence = inspect_interrupted(task_dir, snapshot, plain_fn)
     with acquire_lock(ws_root, probe["requirement_id"], plain_fn):
         state = load_state(state_path)
-        replayed = check_idempotency(state, payload.get("idempotency_key"), payload)
+        replayed = check_transition(state, "user", payload.get("idempotency_key"), payload)
         if replayed is not None:
             return replayed
         log_repaired = maybe_auto_repair_log(task_dir, state, plain_fn)
-        expected = payload.get("expected_revision")
-        ensure(expected == state["revision"],
-               f"版本冲突：预期 {expected}，实际 {state['revision']}",
-               code=3, error_code="REVISION_CONFLICT")
         stage_from = state["current_stage"]
-        note = apply_user_event(task_dir, state, payload, plain_fn)
-        next_action = payload.get("next_action") or note
+        finalized = kind in ("set_requirement_title", "resume_rename")
+        if kind == "verify_pending":
+            ensure(state == snapshot, "核实期间任务或归属已变化", code=3, error_code="REVISION_CONFLICT")
+            note = finish_verification(state, evidence)
+            if (state["status"] == "active" and snapshot["pending_verification"]["agent"] == "devflow-delivery"
+                    and "push" in snapshot["pending_verification"]["actions"]
+                    and (state["results"].get("review") or {}).get("review_passed") is True
+                    and state["delivery_state"].get("epoch") == state["delivery_epoch"]):
+                note = evaluate_delivery_completion(state, task_dir, plain_fn)
+        elif kind == "abort_in_flight":
+            note = abort_in_flight(state, payload)
+        elif finalized:
+            req = state["results"].get("requirement") or {}
+            ensure(not state["in_flight"] and req.get("status") == "completed" and not req.get("invalidated"),
+                   "必须已完成有效提取且无在途任务")
+            ensure(not any(k in payload for k in ("source", "target", "workspace")), "不能指定定名路径")
+            if kind == "set_requirement_title":
+                check_file_in_subdir(task_dir, state["artifacts"]["requirement_document"],
+                                     "01-requirement", plain_fn, "需求说明文档")
+                prepare_rename(task_dir, state, payload.get("title"), plain_fn)
+            task_dir = resume_rename(task_dir, state, plain_fn)
+            state_path = task_dir / STATE_FILE
+            note = "已完成定名，按当前阶段继续"
+        else:
+            note = apply_user_event(task_dir, state, payload, plain_fn)
+        next_action = note if kind in ("abort_in_flight", "verify_pending") else payload.get("next_action") or note
         response = {
+            "finalized": finalized,
+            "pending_verification": state["pending_verification"],
+            "verification": state.get("last_verification") if kind == "verify_pending" else None,
             "ok": True,
             "changed": True,
             "workspace": state["workspace"],

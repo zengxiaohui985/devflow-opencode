@@ -64,7 +64,7 @@ def family(db, root):
     return {row["id"]: row for row in rows}
 
 
-# 仅在本地按文件路径和错误关键词分类；不查询命令、工具输出、文件内容或对话正文。
+# 命令、错误在 SQLite 函数内归类，查询结果不返回其原文，不读取工具输出或对话正文。
 MESSAGES = """
     SELECT id, json_extract(data,'$.agent') agent, json_extract(data,'$.modelID') model,
            json_extract(data,'$.time.created') start, json_extract(data,'$.time.completed') end,
@@ -85,7 +85,7 @@ TOOLS = """
                 THEN coalesce(json_extract(data,'$.state.input.filePath'),
                               json_extract(data,'$.state.input.file_path')) END file,
            CASE WHEN json_extract(data,'$.state.status')='error'
-                THEN error_group(json_extract(data,'$.state.error')) END problem,
+                THEN error_group(json_extract(data,'$.tool'), json_extract(data,'$.state.error')) END problem,
            CASE WHEN json_extract(data,'$.tool')='bash'
                 THEN coalesce(json_extract(data,'$.state.metadata.exit'),
                               json_extract(data,'$.state.metadata.exitCode')) END exit_code,
@@ -102,10 +102,11 @@ STATE_WRITE_OPS = {"state:init", "state:dispatch", "state:record", "state:user-e
 STATE_TOOLS = {op.replace("state:", "devflow_state_").replace("-", "_"): op
                for op in STATE_WRITE_OPS | {"state:inspect"}}
 STATE_EXIT_LABELS = {
+    1: "状态退出码 1（内部异常）",
     2: "状态退出码 2（校验/前提）",
     3: "状态退出码 3（版本冲突）",
     4: "状态退出码 4（锁冲突）",
-    5: "状态退出码 5（日志冲突）",
+    5: "状态退出码 5（状态/日志冲突）",
     6: "状态退出码 6（旧版格式）",
 }
 
@@ -122,8 +123,12 @@ def state_cmd(command):
     return f"workspace:{m.group(3)}"
 
 
-def error_group(error):
+def error_group(tool, error):
     # 固定标签，原始错误可能包含整条命令、凭据或文件内容，不能进入报告。
+    if tool in STATE_TOOLS and isinstance(error, str):
+        match = re.match(r"^\s*(?:Error:\s*)?DevFlow exit=([1-6]):", error)
+        if match:
+            return STATE_EXIT_LABELS[int(match[1])]
     text = str(error or "").lower()
     for label, clues in (
         ("授权被拒提示", ("rejected permission", "rejects permission", "permission rejected",
@@ -201,7 +206,7 @@ def remaining(interval, waits):
 
 
 def analyze(db, root):
-    db.create_function("error_group", 1, error_group)
+    db.create_function("error_group", 2, error_group)
     db.create_function("state_cmd", 1, state_cmd)
     tree = family(db, root)
     agents, tools = defaultdict(Counter), defaultdict(Counter)
@@ -233,6 +238,9 @@ def analyze(db, root):
             if writing_yaml:
                 agents[role]["yaml_ok"] += t["status"] == "completed"
             sop = STATE_TOOLS.get(name, t["state_op"])
+            if name == "devflow_root" or sop == "workspace:root":
+                agents[role]["root_calls"] += 1
+                sop = "workspace:root"
             is_state_cli = bool(sop and sop.startswith("state:"))
             if is_state_cli:
                 agents[role]["state_calls"] += 1
@@ -387,12 +395,12 @@ def diagnostics(result, roles):
                   state_rows) if state_rows else "<p>未观察到直接操作 task.yaml 的记录。</p>"
     cli_rows = []
     for role, s in roles:
-        if s["state_calls"]:
-            cli_rows.append((role, s["state_calls"], s["state_inspect"], s["state_writes"],
+        if s["state_calls"] or s["root_calls"]:
+            cli_rows.append((role, s["root_calls"], s["state_calls"], s["state_inspect"], s["state_writes"],
                              s["state_ok"], elapsed(s.get("state_tool_ms")), s["state_messages"],
                              elapsed(s.get("state_message_ms")), s["state_only"],
                              elapsed(s.get("state_only_ms"))))
-    cli_state = table("角色 总调用 只读查询 写转移尝试 写成功 工具占用 相关消息 相关时长 仅状态消息 仅状态时长",
+    cli_state = table("角色 root查询 状态调用 inspect查询 写转移尝试 写成功 工具占用 相关消息 相关时长 仅状态消息 仅状态时长",
                       cli_rows) if cli_rows else "<p>未观察到 state 状态脚本调用记录。</p>"
     files = table("角色 文件类别 read edit write 失败 累计占用", (
         (role, group, s["read"], s["edit"], s["write"], s["errors"], elapsed(s.get("ms")))
@@ -413,11 +421,11 @@ def diagnostics(result, roles):
 <p>写入尝试含 edit、write，成功只看工具完成状态。写工具占用按角色合并重叠区间，可能含授权等待，不等于磁盘耗时。
 相关消息指调用过这些写工具的 AI 消息；仅写消息是其中没有其他工具的子集。相关时长沿用角色自身口径，包含生成、网络和工具等待，不代表可节省的时间。三列时长不能相加。</p>
 <h2>状态脚本调用 · 确定性状态机指标</h2>{cli_state}
-<p>按结构化工具名或旧版 state 子命令枚举归类，不输出原始命令、路径或 JSON 内容。只读查询为 inspect；写转移含 init/dispatch/record/user-event/repair-log，按工具完成状态和可用退出码统计。</p>
+<p>task.json 由状态脚本维护。root 只读定位工作区，单列且不计入状态调用和时长；inspect 为状态查询。写转移含 init/dispatch/record/user-event/repair-log，按工具完成状态和可用退出码统计。</p>
 <h2>文件操作分布</h2>{files}
-<p>按文件名或扩展名归类，包含失败尝试。task.yaml 和 flow-log.md 仅按同名识别。只统计直接 read / edit / write，不猜测命令、补丁或外部脚本内部的读写。</p>
+<p>按文件名或扩展名归类，包含失败尝试。task.json、旧 task.yaml 和 flow-log.md 仅按同名识别。只统计直接 read / edit / write，不猜测命令、补丁或外部脚本内部的读写。</p>
 <h2>异常与退出码</h2>{errors}
-<p>工具报错按本地错误关键词分类，不是根因判定。Bash 已完成但非零单列，例如搜索无结果也可能返回非零。未记录的原因不推断。</p>
+<p>状态工具报错优先识别退出码 1–6，其他按固定关键词归类，每次失败只归一类。Bash 已完成但非零单列，例如搜索无结果也可能返回非零。未记录的原因不推断。</p>
 <h2>最慢的 15 次工具调用</h2>{slow}
 <p>按单次占用排序，排除 task、question。没有独立授权时间时，不能从时长推断是否在等授权。</p>
 <details><summary>各角色的工具调用明细</summary>{cross}</details>"""

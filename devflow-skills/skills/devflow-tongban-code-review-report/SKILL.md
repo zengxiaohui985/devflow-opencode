@@ -14,7 +14,7 @@ description: 将已完成的代码或独立 SQL 评审结果生成本地 HTML。
 2. MUST 使用[渲染器](scripts/render_review_report.py)自动统计、核对结论、转义文本并生成报告。MUST NOT 手写 HTML、自行增删问题、变更级别或调整结论。
 3. MUST 仅在工具成功后返回其给出的绝对路径。返回的是报告生成结果，不代表评审通过。多个仓库分别调用，保留各自的成功结果与失败原因。
 
-仅调用 `devflow_report`，传任务根目录绝对路径 `workspace` 和上述格式的原始对象 `payload`。工具固定写入本任务的 `03-review/`。禁止使用 Shell、临时 JSON 文件或手工转码。
+仅调用 `devflow_report`，传本轮派发的顶层 `execution_id`、任务根目录绝对路径 `workspace` 和上述格式的原始对象 `payload`。工具固定写入本任务的 `03-review/`。由工具绑定当前输入和执行标识、写入 HTML 元数据并追加 `.receipts/` 凭据，不修改任务版本。每个对象本轮生成一份；只回传工具返回的真实路径，禁止手工补写凭据、改 HTML 或将旧件冒充新件。禁止使用 Shell、临时 JSON 文件或手工转码。
 
 代码报告名为 `{仓库名称}_{开发分支}_#{需求标识}_{YYYYMMDD-HHMMSS}.html`，SQL 报告名为 `SQL评审报告_#{需求标识}_{YYYYMMDD-HHMMSS}.html`。路径中的非法字符会替换为下划线，报告正文保留原始文字。
 

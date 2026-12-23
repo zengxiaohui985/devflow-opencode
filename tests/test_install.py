@@ -2,6 +2,7 @@
 import importlib.util
 import json
 import os
+from fnmatch import fnmatchcase
 from argparse import Namespace
 from pathlib import Path, PureWindowsPath
 import subprocess
@@ -33,6 +34,14 @@ class InstallTests(unittest.TestCase):
                                      "DEVFLOW_API_DOCS": str(self.library)})
         env.start()
         self.addCleanup(env.stop)
+
+    def test_venv_warns_before_binding(self):
+        with patch.object(sys, "prefix", "temporary-venv"), patch.object(sys, "argv", ["install.py"]), \
+                patch.object(installer, "check_package", side_effect=ValueError("stop")), \
+                patch("builtins.print") as output, self.assertRaisesRegex(ValueError, "stop"):
+            installer.main()
+        self.assertIn("虚拟环境", str(output.call_args_list))
+        self.assertIn("install.py --update", str(output.call_args_list))
 
     def test_payload(self):
         files = installer.payload(self.cfg)
@@ -110,11 +119,22 @@ class InstallTests(unittest.TestCase):
                 "devflow-requirement": {"fetch"}, "devflow-code-review": {"report"},
                 "devflow-delivery": {"api_inspect", "api_merge"},
             }
+            if name != installer.PRIMARY:
+                allowed.setdefault(name, set()).add("kb_read")
             self.assertEqual({line.strip().split(":")[0][8:] for line in header.splitlines()
                               if line.startswith("  devflow_") and line.endswith(": allow")},
                              allowed.get(name, set()))
             if name == "devflow-delivery":
                 self.assertIn('"git commit -m *": ask', header)
+                for prefix in ("story_", "bugfix_"):
+                    self.assertIn(f'"git push --no-follow-tags * *:refs/heads/{prefix}*": ask', header)
+                self.assertIn('"git push * HEAD:refs/heads/*": deny', header)
+                for source in ("+*", ""):
+                    rule = f'"git push * {source}:refs/heads/*": deny'
+                    self.assertIn(rule, header)
+                    self.assertGreater(header.index(rule), header.rindex('"git push --no-follow-tags'))
+                for option in ("--force", "--all", "--mirror", "--delete"):
+                    self.assertIn(f'"git push *{option}*": deny', header)
             if name == "devflow-development":
                 self.assertIn(self.work.as_posix() + '/*": deny', header)
 
@@ -145,15 +165,19 @@ class InstallTests(unittest.TestCase):
             self.assertNotIn("__DEVFLOW_KNOWLEDGE__", role)
             self.assertEqual("devflow-tongban-knowledge: allow" in header, enabled)
             self.assertEqual("devflow-tongban-knowledge" in body, enabled)
-            self.assertEqual(kb.as_posix() in body, enabled)
-            external = header.split("  external_directory:")[1]
-            self.assertEqual(kb.as_posix() + '/*": allow' in external, enabled)
-            if enabled:
-                self.assertIn(kb.as_posix() + '/*.md": allow', header)
-                self.assertIn(kb.as_posix() + '/.*/*": deny', external)
-            if enabled and name not in ("devflow-code-review", "devflow-delivery"):
-                edit = header.split("\n  edit:\n")[1]
-                self.assertIn(kb.as_posix() + '/*": deny', edit)
+            self.assertNotIn(kb.as_posix(), body)
+            self.assertEqual("devflow_kb_read: allow" in header, enabled)
+            self.assertEqual("devflow_kb_read" in body, enabled)
+            self.assertNotIn(kb.as_posix() + '/*": allow', header)
+            self.assertNotIn(kb.as_posix() + '/*.md": allow', header)
+            for permission in ("external_directory", "read", "edit"):
+                if f"\n  {permission}: deny" not in header:
+                    section = header.split(f"\n  {permission}:\n")[1].replace("\n    ", "\n").split("\n  ", 1)[0]
+                    self.assertIn(kb.as_posix() + '/*": deny', section)
+                    if permission == "external_directory":
+                        self.assertIn(kb.parent.as_posix() + '/?": deny', section)
+                        self.assertFalse(fnmatchcase(self.work.as_posix() + "/*", kb.parent.as_posix() + "/?"))
+        self.assertEqual(json.loads(files[Path("scripts/devflow-tools.json")])["knowledge"], str(kb))
         original = installer.payload(self.cfg)
         installer.sync_files(self.cfg, original, lambda: None)
         installer.sync_files(self.cfg, files, lambda: None, update=True, knowledge=bound)
@@ -178,16 +202,56 @@ class InstallTests(unittest.TestCase):
                 installer.payload(self.cfg, projects=[kb], knowledge=conflict)
 
     def test_knowledge_read_scope(self):
-        from fnmatch import fnmatchcase
         kb = PureWindowsPath(r"D:\企业 知识库")
-        rules, _ = installer.knowledge_rules(kb)
+        rules = installer.knowledge_rules(kb)
         for rel in ["INDEX.md", "policy/new/topic.md", "templates/test.md",
                     "standards/rules.md", ".git/secret.md", ".local/test.md",
                     "policy/.draft/test.md", "config.json"]:
             for sep in ("/", "\\"):
                 path = (kb / rel).as_posix().replace("/", sep)
                 matches = [action for pattern, action in rules if fnmatchcase(path, pattern)]
-                self.assertEqual(matches[-1], "allow" if rel in ("INDEX.md", "policy/new/topic.md") else "deny")
+                self.assertEqual(matches[-1], "deny")
+
+    def test_kb_paths_encoding_and_limits(self):
+        kb = self.base / "知识"
+        area = kb / "业务"
+        area.mkdir(parents=True)
+        page = area / "说明.md"
+        page.write_bytes(("中" * 4000 + "\n" + "文" * 2000).encode())
+        (kb / "INDEX.md").write_bytes(b"index")
+        installer.sync_files(self.cfg, installer.payload(self.cfg, knowledge=kb), lambda: None, knowledge=kb)
+        with patch.object(helper, "__file__", str(self.cfg / "scripts/devflow_workspace.py")):
+            def read(path, offset=1, limit=200):
+                return helper.read_knowledge(dict(rel_path=path, offset=offset, limit=limit))
+            for path in ("", ".", "../INDEX.md", "业务/../INDEX.md", "/INDEX.md", "D:/INDEX.md",
+                         r"\\server\share\INDEX.md", "业务//说明.md", "业务/./说明.md", "业务\\说明.md",
+                         ".git/a.md", "业务/.hidden.md", "业务/.local/a.md", "业务/templates/a.md",
+                         "STANDARDS/a.md", "NUL.md", "INDEX.md:file.md", "a.json", "config.yaml"):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "KB_INVALID_PATH"):
+                    read(path)
+            for off, lim in [(0, 1), (True, 1), (1, 0), (1, 201), (2, 1.5)]:
+                with self.assertRaisesRegex(ValueError, "KB_INVALID_RANGE"):
+                    read("INDEX.md", off, lim)
+            first = read("业务/说明.md")
+            self.assertEqual(first["next_offset"], 2)
+            self.assertEqual(first["content"] + read("业务/说明.md", 2)["content"], page.read_text(encoding="utf-8"))
+            with self.assertRaisesRegex(ValueError, "KB_NOT_FOUND"):
+                read("不存在.md")
+            page.write_bytes(b"\xff")
+            with self.assertRaisesRegex(ValueError, "KB_INVALID_ENCODING"):
+                read("业务/说明.md")
+            page.write_bytes(b"x"*16385)
+            with self.assertRaisesRegex(ValueError, "KB_LINE_TOO_LONG"):
+                read("业务/说明.md")
+            try:
+                (kb / "alias").symlink_to(area, target_is_directory=True)
+                (kb / "link.md").symlink_to(kb / "INDEX.md")
+                (kb / "outside").symlink_to(self.base, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(str(exc))
+            for path in ("alias/说明.md", "link.md", "outside/INDEX.md"):
+                with self.assertRaisesRegex(ValueError, "KB_INVALID_PATH"):
+                    read(path)
 
     def test_api_library_boundaries(self):
         repo = self.base / "代码"
@@ -225,10 +289,12 @@ class InstallTests(unittest.TestCase):
             run.assert_not_called()
             args.story_id = "77914"
             helper.run_tool(args)
+            self.assertTrue(0 < run.call_args.kwargs["timeout"] <= 180)
             self.assertEqual(run.call_args.args[0][-4:], ["--story-id", "77914", "--attachment-dir",
                                                          str(task / "01-requirement")])
             args.action = "report"
             helper.run_tool(args)
+            self.assertTrue(0 < run.call_args.kwargs["timeout"] <= 60)
             self.assertEqual(run.call_args.args[0][-4:], ["--input", "-", "--output-dir",
                                                          str(task / "03-review")])
             helper.tool_path("report").write_bytes(b"tampered")

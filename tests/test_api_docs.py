@@ -151,6 +151,23 @@ class ApiDelivery(unittest.TestCase):
         self.assertEqual(retry["interfaces"][0]["action"], "沿用")
         self.assertEqual(result["output_sha256"], retry["output_sha256"])
 
+    def test_managed_output_after_not_applicable_and_external_edit(self):
+        first = self.call(entry())
+        state = self.task / "task.json"
+        def history(output):
+            state.write_text(json.dumps(dict(delivery_state=dict(
+                api_merge=None, last_api_output_sha256=output))), encoding="utf-8")
+        history(first["output_sha256"])
+        second = api.run("merge", self.library, self.task, dict(
+            interfaces=[entry("/second")], output_sha256=first["output_sha256"]))
+        history(second["output_sha256"])
+        target = Path(second["output"])
+        target.write_bytes(b"external edit")
+        with self.assertRaisesRegex(ValueError, "历史摘要"):
+            api.run("merge", self.library, self.task, dict(interfaces=[entry("/third")],
+                    output_sha256=api.digest(target.read_bytes())))
+        self.assertEqual(target.read_bytes(), b"external edit")
+
     def test_reject_invalid_batch_before_writing(self):
         a = entry()
         for bad in [a, entry("/../x"), entry("/api/?x"), entry(proxy=".."),

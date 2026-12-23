@@ -185,6 +185,34 @@ class InsightsTest(unittest.TestCase):
         self.assertNotIn("机密输出", report)
         self.assertNotIn("机密问题", report)
 
+    def test_structured_exit_codes_exact_private_and_counted_once(self):
+        with closing(sqlite3.connect(self.path)) as db:
+            def add(name, error, status="error"):
+                data = dict(type="tool", tool=name, state=dict(status=status, error=error,
+                    input=dict(payload={"token": "密钥正文"}), metadata=dict(exit=5), output="机密输出"))
+                db.execute("INSERT INTO part VALUES ('root','root',?)", (json.dumps(data),))
+            for n, op in enumerate(("init", "inspect", "record", "dispatch", "repair_log", "user_event"), 1):
+                prefix = "Error: " if n % 2 else ""
+                add("devflow_state_" + op, f"{prefix}DevFlow exit={n}: timeout /隐私路径/ token=不展示")
+            for name in ("devflow_state_unknown", "devflow_report", "devflow_kb_read", "read", "devflow_root"):
+                add(name, "DevFlow exit=2: timeout")
+            add("devflow_state_record", "正文 DevFlow exit=4: timeout")
+            add("devflow_state_record", "DevFlow exit=20: timeout")
+            add("devflow_state_record", "DevFlow exit=3: timeout", "completed")
+            db.commit()
+        with closing(insights.connect(self.path)) as db:
+            data = insights.analyze(db, "root")
+        issues = data["issues"]
+        self.assertEqual(sum(issues.values()), 13)
+        self.assertEqual(sum(n for k, n in issues.items() if k[-1] == "超时提示"), 7)
+        for code in range(1, 7):
+            self.assertEqual(sum(n for k, n in issues.items() if k[-1] == insights.STATE_EXIT_LABELS[code]), 1)
+        stats = data["agents"]["devflow-orchestrator"]
+        self.assertEqual((stats["state_calls"], stats["state_ok"], stats["root_calls"]), (9, 1, 1))
+        report = insights.render(data)
+        for secret in ("不展示", "隐私路径", "密钥正文", "机密输出", "DevFlow exit="):
+            self.assertNotIn(secret, report)
+
     def test_unavailable(self):
         self.assertNotEqual(self.run_cli("--session", "missing").returncode, 0)
         self.path = self.directory / "不存在.db"

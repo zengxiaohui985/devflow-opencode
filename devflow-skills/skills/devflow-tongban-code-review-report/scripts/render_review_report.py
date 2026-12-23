@@ -212,8 +212,19 @@ def render(data, groups, template):
         "ISSUE_DETAILS": render_details(groups),
         "REVIEW_CONCLUSION": escaped(data["review_conclusion"]),
         "CONCLUSION_CLASS": conclusion_class(data["review_conclusion"]),
+        "REPORT_META": report_metadata(data),
     }
     return fill_template(template, replacements, {"REPOSITORY_NAME": 3, "REVIEW_TIME": 2})
+
+
+def report_metadata(data):
+    context = data.get("_devflow")
+    if not context:
+        return ""
+    meta = dict(context, review_conclusion=data["review_conclusion"],
+                counts={s: sum(i["severity"] == s for i in data["issues"]) for s in SEVERITIES})
+    raw = json.dumps(meta, ensure_ascii=False, sort_keys=True).replace("<", "\\u003c")
+    return '<script type="application/json" id="devflow-report-meta">' + raw + '</script>'
 
 
 def fill_template(template, replacements, counts):
@@ -398,6 +409,7 @@ def render_sql(data, issues, template):
         "STATEMENTS": "".join(sections),
         "PENDING": ("<section><h2>待确认项</h2><ul>" + "".join(pending) + "</ul></section>") if pending else "",
         "CONCLUSION_CLASS": conclusion_class(data["review_conclusion"]),
+        "REPORT_META": report_metadata(data),
         "REVIEW_CONCLUSION": escaped(data["review_conclusion"]),
         "COUNTS": sql_counts(data["issues"]),
     }, {"REQUIREMENT_ID": 2})

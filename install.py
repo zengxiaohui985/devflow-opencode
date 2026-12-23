@@ -100,15 +100,13 @@ def select_knowledge(cfg, requested):
 
 
 def knowledge_rules(path):
-    # external_directory 匹配文件所在目录；read 单独收窄到知识页。后匹配的规则优先。
-    reads, excluded = [], []
+    # external_directory 使用绝对目录；read/edit 还可能使用相对 worktree 的路径。
+    denied = set()
     for pattern in path_patterns(path):
-        base, sep = pattern[:-1], pattern[-2]
-        reads.extend([(pattern, "deny"), (pattern + ".md", "allow")])
-        for part in (".*", "*" + sep + ".*", "templates", "standards"):
-            for suffix in ("", sep + "*"):
-                excluded.append((base + part + suffix, "deny"))
-    return reads + excluded, excluded
+        sep = pattern[-2]
+        for prefix in (pattern[:-2], ".." + sep + path.name, ".." + sep + "*" + sep + path.name):
+            denied.update((prefix, prefix + sep + "*"))
+    return [(pattern, "deny") for pattern in sorted(denied)]
 
 
 def append_permissions(header, tool, entries):
@@ -129,26 +127,31 @@ def render_agent(name, template, cfg, root, projects, locations, library, knowle
     skills = re.findall(r"^    (devflow-tongban-[a-z-]+): allow$", header, re.M)
     uses_kb = "devflow-tongban-knowledge" in skills
     check(uses_kb == ("__DEVFLOW_KNOWLEDGE__" in body), f"{name} 知识库权限与入口不一致")
-    exclusions = []
+    exclusions = knowledge_rules(knowledge) if knowledge else []
+    check(uses_kb == ("  devflow_kb_read: allow" in header), f"{name} 知识工具与 Skill 权限不一致")
     if uses_kb:
-        body = body.replace("__DEVFLOW_KNOWLEDGE__", knowledge.as_posix() if knowledge else "未配置")
-        if knowledge:
-            folders.append(knowledge)
-            reads, exclusions = knowledge_rules(knowledge)
-            header = append_permissions(header, "read", reads)
+        body = body.replace("__DEVFLOW_KNOWLEDGE__", "已绑定" if knowledge else "未配置")
+    if exclusions:
+        header = append_permissions(header, "read", exclusions)
+        if "\n  edit: deny" not in header:
+            header = append_permissions(header, "edit", exclusions)
     folders.extend(locations[key] for key in skills)
     rules = ['  external_directory:', '    "*": ask']
     for path in dict.fromkeys(folders):
         rules.extend(f"    {json.dumps(pattern, ensure_ascii=False)}: allow"
                      for pattern in path_patterns(path))
     rules.extend(f"    {json.dumps(pattern, ensure_ascii=False)}: deny" for pattern, _ in exclusions)
+    if knowledge:
+        # 宿主对目录请求匹配的是字面量 dir/*。? 只匹配末尾一个字符，
+        # 不把同一父目录下的业务工程 dir/repo/* 一并拒绝。
+        for parent in knowledge.parents:
+            for pattern in path_patterns(parent):
+                rules.append(f"    {json.dumps(pattern[:-1] + '?', ensure_ascii=False)}: deny")
     check(header.count("  external_directory: ask") == 1, f"{name} 缺少外部目录权限模板")
     header = header.replace("  external_directory: ask", "\n".join(rules))
     protected = []
     if name == "devflow-development":
         protected.extend([root, cfg, library, *(locations[k] for k in skills)])
-    if knowledge and uses_kb and "\n  edit: deny" not in header:
-        protected.append(knowledge)
     if protected:
         denied = set()
         for folder in protected:
@@ -202,6 +205,7 @@ def payload(cfg, root=None, projects=(), locations=None, knowledge=None):
               f"接口库不能与工作区、配置、安装包或可信工程重叠：{protected}")
     locations = locations or {name: cfg / "skills" / name for name in SKILLS}
     if knowledge:
+        check(not Path.cwd().resolve().is_relative_to(knowledge), "不能从知识库内运行安装或检查")
         for protected in (root, cfg, KIT, library, *projects, *locations.values()):
             check(not knowledge.is_relative_to(protected) and not protected.is_relative_to(knowledge),
                   f"独立知识库与其他受管目录重叠：{protected}")
@@ -216,6 +220,7 @@ def payload(cfg, root=None, projects=(), locations=None, knowledge=None):
     template = (KIT / "opencode" / tool).read_text(encoding="utf-8")
     check(template.count("__DEVFLOW_PYTHON__") == 1 and Path(sys.executable).is_absolute(),
           "无法绑定 OpenCode 工具或 Python 解释器")
+    template = template.replace("__DEVFLOW_KB_ROOT__", json.dumps(str(knowledge) if knowledge else None))
     files[tool] = template.replace("__DEVFLOW_PYTHON__", json.dumps(sys.executable)).encode()
     source = KIT / "devflow-skills"
     for name in SKILLS:
@@ -237,6 +242,7 @@ def payload(cfg, root=None, projects=(), locations=None, knowledge=None):
                          "hashes": {p.name: sha256(data).hexdigest() for p, data in files.items()
                                     if p.parent == base and p.suffix == ".py"}}
     tools["api-docs"]["library"] = str(library)
+    tools["knowledge"] = str(knowledge) if knowledge else None
     files[Path("scripts/devflow-tools.json")] = json.dumps(tools, sort_keys=True).encode()
     return files
 
@@ -400,7 +406,7 @@ def persist_windows(root, name=ENV):
         0xFFFF, 0x001A, 0, ctypes.c_wchar_p("Environment"), 2, 2000, None)
 
 
-def verify(cfg, root):
+def verify(cfg, root, knowledge=None):
     installed = json.loads(cli("debug", "agent", PRIMARY))
     check(installed["mode"] == "primary" and "devflow_state_record" in installed["prompt"],
           "总指挥加载来源不匹配，检查同名项目配置")
@@ -414,6 +420,12 @@ def verify(cfg, root):
     result = json.loads(response["result"]["output"])
     check(Path(result.get("workspace_root", "")) == root,
           "工作区检查失败，核对 OpenCode 自定义工具、Python 和 DEVFLOW_WORKSPACE")
+    if knowledge:
+        response = json.loads(cli("debug", "agent", "devflow-design", "--tool", "devflow_kb_read",
+                                  "--params", '{"rel_path":"INDEX.md","offset":1,"limit":1}'))
+        page = json.loads(response["result"]["output"])
+        check(page.get("rel_path") == "INDEX.md" and page.get("offset") == 1 and "content" in page,
+              "知识库只读工具检查失败")
 
 
 def main():
@@ -427,6 +439,9 @@ def main():
     mode.add_argument("--update", action="store_true", help="更新未被手工修改的已安装文件")
     args = parser.parse_args()
     check(sys.version_info >= (3, 10), "需要 Python 3.10+")
+    if sys.prefix != sys.base_prefix:
+        print(f"注意：结构化工具绑定虚拟环境解释器 {sys.executable}。"
+              "若移动或删除环境，请用可用的 Python 运行 install.py --update 并重启 OpenCode。")
     check(shutil.which("git"), "请先安装 Git 并加入 PATH")
     check_package()
     if args.check or args.update:
@@ -466,7 +481,7 @@ def main():
     if args.check:
         missing = validate_files(cfg, files)
         check(not missing, f"缺少安装文件：{missing[:3]}")
-        verify(cfg, root)
+        verify(cfg, root, knowledge)
     else:
         if os.name == "nt":
             old = windows_value()
@@ -474,7 +489,7 @@ def main():
                   f"已有不同的用户变量 {ENV}={old}。如需迁移请先核对原任务和路径。")
         root.mkdir(parents=True, exist_ok=True)
         os.environ[ENV] = str(root)
-        sync_files(cfg, files, lambda: verify(cfg, root), update=args.update, projects=projects,
+        sync_files(cfg, files, lambda: verify(cfg, root, knowledge), update=args.update, projects=projects,
                    knowledge=knowledge)
         if os.name == "nt" and windows_value(API_ENV) != str(library):
             persist_windows(library, API_ENV)

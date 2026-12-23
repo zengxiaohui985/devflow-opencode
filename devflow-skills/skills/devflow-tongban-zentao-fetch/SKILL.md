@@ -5,7 +5,7 @@ description: 按禅道需求编号或地址读取单条需求的当前正文、�
 
 # 禅道需求获取
 
-仅调用 `devflow_fetch`，传任务根目录绝对路径 `workspace` 和数字字符串 `story_id`（链接先提取唯一编号）。工具调用[获取脚本](scripts/fetch.py)，将附件与图片存到当前任务的 `01-requirement/`。禁止自行拼接 Shell 命令。
+仅调用 `devflow_fetch`，传本轮派发的顶层 `execution_id`、任务根目录绝对路径 `workspace` 和数字字符串 `story_id`（链接先提取唯一编号）。工具调用[获取脚本](scripts/fetch.py)，将附件与图片存到当前任务的 `01-requirement/`。禁止自行拼接 Shell 命令。
 
 运行环境 MUST 提供 `ZENTAO_URL` 和 `ZENTAO_TOKEN`，或在没有 Token 时提供 `ZENTAO_ACCOUNT`、`ZENTAO_PASSWORD`。MUST NOT 将凭证写入命令行、文件或对话。脚本直连配置的站点，默认每次请求超时 20 秒。
 

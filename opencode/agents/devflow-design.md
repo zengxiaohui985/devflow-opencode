@@ -21,6 +21,7 @@ permission:
     "02-design/*-*.*.*.*-*.sql": allow
     "*/02-design/设计文档.md": allow
     "*/02-design/*-*.*.*.*-*.sql": allow
+  devflow_kb_read: allow
   external_directory: ask
   bash: deny
   task: deny
@@ -50,7 +51,7 @@ permission:
 
 ## 按功能点完成设计
 
-按功能点选择方案前（含纯 SQL），MUST 用 skill 工具加载 `devflow-tongban-knowledge`。企业知识库根目录（只读）：`__DEVFLOW_KNOWLEDGE__`。按业务目标检索相关规则、工程与接口契约、历史问题和可复用方案。只将影响设计的结论、适用前提及可核依据写进对应设计段落；不能用旧案例覆盖需求，也不把技术选择留给开发。
+按功能点选择方案前（含纯 SQL），MUST 用 skill 工具加载 `devflow-tongban-knowledge`。知识库：__DEVFLOW_KNOWLEDGE__。仅经 `devflow_kb_read` 按库内相对路径读取，未配置时不检索。按业务目标检索相关规则、工程与接口契约、历史问题和可复用方案。只将影响设计的结论、适用前提及可核依据写进对应设计段落；不能用旧案例覆盖需求，也不把技术选择留给开发。
 
 通过 skill 工具按名称加载适用规范，按其入口读取所有命中的相对引用文件。不得以角色提示词替代 Skill。以下是同一功能点的不同设计要求，不是串行阶段：
 
