@@ -243,6 +243,8 @@ def payload(cfg, root=None, projects=(), locations=None, knowledge=None):
                                     if p.parent == base and p.suffix == ".py"}}
     tools["api-docs"]["library"] = str(library)
     tools["knowledge"] = str(knowledge) if knowledge else None
+    tools["projects"] = [str(p) for p in projects]
+    tools["protected"] = [str(p) for p in dict.fromkeys([root, cfg, library, *(p for p in (knowledge,) if p)])]
     files[Path("scripts/devflow-tools.json")] = json.dumps(tools, sort_keys=True).encode()
     return files
 

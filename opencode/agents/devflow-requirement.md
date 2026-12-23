@@ -52,7 +52,7 @@ permission:
 
 ## 返回总指挥
 
-只返回一个 JSON 对象，不另存交接文件。字段：`status`、`requirement_id`、`requirement_title`（实际需求标题，无法确定时为 null）、`summary`、`document`（已回读的绝对路径，否则 null）、`attachments`（实际可用的附件和图片路径数组）、`open_questions`（第 6 章问题及影响数组）、`read_limits`（读取限制及影响数组）、`reason`（阻塞或失败原因，没有则为 null）。没有条目时用空数组。
+只返回一个 JSON 对象，不另存交接文件。字段：`status`、`requirement_id`、`requirement_title`（实际需求标题，无法确定时为 null）、`summary`、`document`（已回读的绝对路径，否则 null）、`candidate_features`（第 3 章提取的结构化候选功能点数组，每项含稳定 `feature_id` 如 `F-01`、`title`、`summary`，供总指挥与开发者对齐范围）、`attachments`（实际可用的附件和图片路径数组）、`open_questions`（第 6 章问题及影响数组）、`read_limits`（读取限制及影响数组）、`reason`（阻塞或失败原因，没有则为 null）。没有条目时用空数组。
 
 - `completed`：存在有效业务内容，文档写入和回读自检通过。有待确认项或部分附件受限不等于失败；如实交接，不声称已读完受限内容。
 - `blocked`：缺少必要输入、无有效业务内容、需求标识冲突、已有文档归属不清或权限不足。指出恢复所需的最少信息。

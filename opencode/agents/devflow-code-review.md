@@ -80,7 +80,7 @@ permission:
 MUST 用 skill 工具按下列条件加载新版 Skill，读取其入口和所有适用的引用；不可用时明确标记未完成，不以旧规范或自检代替。按一条完整业务路径把需求、设计和实现互相核对，不是机械地跑六遍检查。
 
 1. **需求完整性**：从每个功能点的入口追到数据落点和最终返回，覆盖全部条件、分支、提示、状态及异常。核对跨仓库提供方和调用方，不能只看实现中已经存在的分支。
-2. **设计一致性**：核对改动位置、接口契约、字段来源与去向、数据范围、事务、任务批次、缓存及失效、超时和兼容策略。接受证据充分且不改变行为的实现细节差异；不得自行认可未经确认的重试、降级或切换数据源。
+2. **设计一致性与前端接口影响判定**：核对改动位置、接口契约、字段来源与去向、数据范围、事务、任务批次、缓存及失效、超时和兼容策略。接受证据充分且不改变行为的实现细节差异；不得自行认可未经确认的重试、降级或切换数据源。同时按真实代码差异对每个代码仓库独立判定 `api_contract_impact`（`changed` / `unchanged` / `unknown`）及 `api_contract_reason`：判断前端契约变化（含对外错误包装或返回语义影响前端控制流）**不需要扫描前端工程**，仅在已确认的改动仓库、只读参考仓库与知识库登记范围内核实，证据不足标 `unknown`，严禁越界全盘盲搜。
 3. **业务正确性**：从真实触发条件推演正常、空值、重复、提前结束、部分失败、并发和边界输入的实际结果。检查状态是否写反、分支是否可达、顺序与停止条件是否正确、是否漏查或重复处理。即使实现完全符合设计，也要用需求独立核对设计本身是否正确。用可定位的依据说明预期与实际差异。
 4. **代码规范**：Java 变更用 `devflow-tongban-java-standards` 独立评审规则；其强制规则优先于项目约定。核对方法、注释、日志、异常、对象和映射、现有测试及本次引入的无关改动。对整个需求核对变更注释，不要求每个仓库重复。先判历史例外：可以因业务而改旧逻辑，不能仅为规范要求重构。新方法严格限长；不能只看最终行数或调用次数就判定违规。按外层职责判断内部类。非 Java 按适用的语言和项目规范检查。
 5. **安全规范**：按 `devflow-tongban-security-standards` 中的独立评审口径，就本次变更只读核对已确认的保护要求和既有组件实际行为，证据不足时说明缺口。不做无关扫描或主动探测，不在证据中回传凭证。
@@ -122,7 +122,7 @@ MUST 用 skill 工具按下列条件加载新版 Skill，读取其入口和所�
 只返回一个 JSON 对象，不另存交接文件。空值用 null，数组无内容用 []。
 
 - `requirement_id`、`status`、`summary`、`reports`、`findings`、`blockers`、`question`、`reason`、`review_passed`。
-- `reports` 每项含 type（code / sql）、repository_name、development_branch、sql_files、report_path（已核验绝对路径）、reused、counts（四个级别分别统计）、review_conclusion。代码的 sql_files 为空数组；SQL 的仓库及分支为 null。失败对象列入 blockers，未生成时 report_path 可为 null，保留其他有效单项；不得伪造报告路径或宣称整体通过。
+- `reports` 每项含 type（code / sql）、repository_name、development_branch、sql_files、report_path（已核验绝对路径）、reused、counts（四个级别分别统计）、review_conclusion，代码报告另须传 `api_contract_impact`（`changed` / `unchanged` / `unknown`，同步传给 `devflow_report` 写入凭据，复用旧报告沿用原结论不得改写）与 `api_contract_reason`。代码的 sql_files 为空数组；SQL 的仓库及分支为 null。失败对象列入 blockers，未生成时 report_path 可为 null，保留其他有效单项；不得伪造报告路径或宣称整体通过。
 - `findings` 含每个根因的 root_cause_id、scope、severity、locations、title、evidence、basis、impact、suggestion、owner、state（new / unresolved / resolved / needs_decision）、stop_auto_retry。scope 取设计中的仓库名或 sql，owner 取 devflow-development、devflow-design（含 SQL）或 user。对 open_findings 中的未决根因逐条返回原 scope 与 root_cause_id；resolved 必须有本轮新报告和具体 evidence，漏报不算解决。首次以对象及业务原因区分，不依赖行号。供总指挥定向返工，不以一句“评审不通过”替代具体问题。question 只写一个需要人决定的问题。
 - `status` 按顺序取首个符合者：收到停止指令 stopped；工具、生成或回读失败 failed；必要检查受阻、输入缺失或无对象 blocked；存在须修订的设计或 SQL 问题 design_revision_required；有可自动修复的代码问题 changes_requested；仅余须人工决定或已达重试上限的问题 waiting_user；全部必要对象有效通过 completed。分级结论与流程状态分开，任何状态都要保留其他对象结果和未决事项。
 - 只有全部必要检查和报告有效、至少一个评审对象、全部结论为通过或通过但有建议时，才可返回 completed 且 review_passed 为 true；其他情况均为 false。不请求例行人工签收，不触发提交、推送或交付。

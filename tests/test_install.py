@@ -116,8 +116,8 @@ class InstallTests(unittest.TestCase):
             allowed = {
                 installer.PRIMARY: {"root", "state_init", "state_inspect", "state_dispatch",
                                     "state_record", "state_user_event", "state_repair_log"},
-                "devflow-requirement": {"fetch"}, "devflow-code-review": {"report"},
-                "devflow-delivery": {"api_inspect", "api_merge"},
+                "devflow-requirement": {"fetch"}, "devflow-development": {"git_prepare_branch"},
+                "devflow-code-review": {"report"}, "devflow-delivery": {"api_inspect", "api_merge"},
             }
             if name != installer.PRIMARY:
                 allowed.setdefault(name, set()).add("kb_read")

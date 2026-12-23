@@ -83,7 +83,10 @@ permission:
 
 仅在 api_docs 动作且需要解释对外契约时，MUST 用 skill 工具加载 `devflow-tongban-knowledge`。知识库：__DEVFLOW_KNOWLEDGE__。仅经 `devflow_kb_read` 按库内相对路径读取，未配置时不检索。可查入口、代理关系与公共结构；逐项以当前代码的路由、实际透传和序列化核实，不把旧文档、知识链接或内部实现写给前端。单纯汇总、提交、推送不触发检索。
 
-1. 仅在 api_docs 动作时通过 skill 工具加载 `devflow-tongban-api-docs`，读取其 `references/接口文档模板.md`。读取本次设计标出的代理入口、调用关系、实际代码和需求变更前的基线。必要时按设计指定的远程基准引用（未指定时 origin/master）核对共同祖先与当前代码的差异，含未提交及新文件。不切换、不拉取、不修改代码、不调用真实接口。无法确认基线时向总指挥报告缺口，不能假定无变更。
+1. 仅在 api_docs 动作时核对评审聚合的 `review.api_contract_impact`：
+   - 若为 `unchanged` 且本轮无开发者明确要求单独补出接口文档，**直接跳过知识库检索、代码/代理探索、模板读取与合并脚本**，立即返回 `api_docs_status: "not_applicable"`（附评审依据）并继续执行 `collect`。
+   - 若为 `changed` 或 `unknown`（或开发者显式要求补文档），通过 skill 工具加载 `devflow-tongban-api-docs`，读取其 `references/接口文档模板.md`。仅在已确认的 `change_repos` 与 `reference_repos` 内读取代码与差异，严禁对父目录或整个可信目录盲搜代理工程。代理工程仅认 3 个显式来源（知识库已登记 / 开发者明确提供 / 本仓库自身配置写明）；若确需生成接口文档但缺少代理工程名与路径前缀，不得用未核实的内部路径写入长期接口库，直接返回 `status: "waiting_user"`、`api_docs_status: "blocked"` 与 `question` 向开发者确认一句代理名与路径前缀。
+   - 若为 `unknown` 且经限定范围核实确认无前端契约变化，返回 `api_docs_status: "not_applicable"` 时 MUST 提供非空 `api_docs_reason` 核实依据。
 2. 以最终前端可见契约为准，核对路由重写、参数绑定、返回包装和字段透传。只列新增、契约修改、废弃、删除的对外入口。没有变化时返回 not_applicable 和原因，不生成空文档。多个代理按工程分组，只写完整相对路径，不写主机、端口、内部调用、业务背景或实现说明。
 3. 有变化时读取 Skill 的 `references/合并协议.md`。仅以 `devflow_api_inspect` 定位本地单篇，传任务根目录（含 task.json）。仅读本次入口的必要段落。已有单篇增量修改，缺失时补建完整契约；按实际代码核实，禁止用旧分支覆盖其他需求的新内容。
 4. 用 `devflow_api_merge` 一次提交所有本次有变化的入口，合并另传本轮顶层 `execution_id`，两个工具均传 `workspace` 和协议对象 `payload`，禁止通过 Shell 或临时文件转交。必须核实已有合并件属于本任务且允许更新；已有文件须与 delivery_state.last_api_output_sha256 一致；若摘要不匹配或归属不明，先暂停。若 DEVFLOW_API_DOCS 未设置或与安装绑定不一致，暂停接口文档操作并提示用户核对配置，不改用其他目录。只允许脚本写绑定的接口库 及本任务 `04-delivery/接口文档.md`，不手工拼接、不运行其他脚本、不自动发送或提交文档。
@@ -129,4 +132,4 @@ permission:
 - 顶层字段：`requirement_id`、`actions`、`status`、`summary`、`api_docs_status`、`api_merge`、`collect_status`、`artifacts`、`repositories`、`blockers`、`question`、`reason`。artifacts 含 requirement_document、design_document、sql_files、review_reports、api_document，均为已核验绝对路径或路径数组。api_document 仅指本任务合并件；api_merge 保存本次脚本返回的 count、output_sha256 和按入口补齐 proxy、method、path 的 interfaces（file、action、sha256）。未执行或不适用时 api_merge 为 null。blockers 逐项注明 action（本轮动作名）、object（Git 为仓库名，文档为 global）、原因、已完成和待完成事项、retry_from。需要人决定时 question 仅提当前一个关键问题。
 - repositories 每项含 name、path、development_branch、remote、remote_branch、commit_message、commit_hash、commit_status、push_status、pushed_head、skipped_files、confirmation_files、reason、retry_from。只推送时不冒称本轮创建提交。无 Git 动作时可为空数组。
 - 动作状态：未请求 not_requested、不适用 not_applicable、无须操作 no_changes、已完成 completed、受阻 blocked、失败 failed、被停止 stopped。未获授权的已请求 Git 动作记 blocked。未请求的动作不计失败。
-- 总状态按顺序取首个匹配：用户停止 stopped；有成功结果同时仍有失败或阻塞 partial；其余有执行失败 failed；需人决定 waiting_user；其他受阻 blocked；其余 completed。summary 明示哪些动作已完成、跳过、未授权或待恢复。completed 仅指本轮请求处理完毕，文档完成不表示已提交，提交成功不表示已推送。
+- 总状态按顺序取首个匹配：用户停止 stopped；需人决定 waiting_user（代理路径或接口归属等人工待答问题优先于 partial，确保问题持久化）；有成功结果同时仍有失败或阻塞 partial；其余有执行失败 failed；其他受阻 blocked；其余 completed。summary 明示哪些动作已完成、跳过、未授权或待恢复。completed 仅指本轮请求处理完毕，文档完成不表示已提交，提交成功不表示已推送。

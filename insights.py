@@ -91,13 +91,23 @@ TOOLS = """
                               json_extract(data,'$.state.metadata.exitCode')) END exit_code,
            CASE WHEN json_extract(data,'$.tool')='bash'
                 THEN state_cmd(json_extract(data,'$.state.input.command')) END state_op,
+           CASE WHEN json_extract(data,'$.tool')='bash'
+                THEN git_cmd_group(json_extract(data,'$.state.input.command')) END git_op,
+           CASE WHEN json_extract(data,'$.tool') IN ('grep','glob')
+                THEN search_scope(json_extract(data,'$.state.input.path'), ?) END search_area,
+           CASE WHEN json_extract(data,'$.tool')='devflow_state_record'
+                 AND json_extract(data,'$.state.status')='completed'
+                 AND json_extract(data,'$.state.input.payload.agent')='devflow-delivery'
+                THEN api_docs_outcome(json_extract(data,'$.state.input.payload.result.api_docs_status')) END api_outcome,
            json_extract(data,'$.state.input.offset') off, json_extract(data,'$.state.input.limit') lim
       FROM part WHERE session_id=? AND json_extract(data,'$.type')='tool'
 """
 
 STATE_CMD_RE = re.compile(
-    r"""devflow_workspace\.py["']?\s+(?:(state)\s+(init|inspect|dispatch|record|user-event|repair-log)|(root|now|finalize|snapshot|fetch|report|api-docs))\b"""
+    r"""devflow_workspace\.py["']?\s+(?:(state)\s+(init|inspect|dispatch|record|user-event|repair-log)|(root|now|finalize|snapshot|fetch|report|api-docs|git-branch))\b"""
 )
+GIT_SUBCMD_RE = re.compile(r"(?:^|[;&|]\s*)git(?:\.exe)?\s+(?:-C\s+\S+\s+)?([a-z-]+)\b", re.I)
+API_OUTCOME_WHITELIST = {"completed", "not_applicable", "blocked", "failed", "stopped", "not_requested"}
 STATE_WRITE_OPS = {"state:init", "state:dispatch", "state:record", "state:user-event", "state:repair-log"}
 STATE_TOOLS = {op.replace("state:", "devflow_state_").replace("-", "_"): op
                for op in STATE_WRITE_OPS | {"state:inspect"}}
@@ -121,6 +131,59 @@ def state_cmd(command):
     if m.group(1) == "state":
         return f"state:{m.group(2)}"
     return f"workspace:{m.group(3)}"
+
+
+def git_cmd_group(command):
+    # 仅返回固定 Git 命令分类，不回传命令原文、参数或分支名。
+    if not command:
+        return None
+    m = GIT_SUBCMD_RE.search(str(command))
+    if not m:
+        return None
+    sub = m.group(1).lower()
+    if sub in ("status", "diff", "log", "rev-parse", "rev-list", "branch", "ls-remote", "ls-files",
+               "merge-base", "remote", "show-ref", "config", "check-ref-format"):
+        return "只读查询"
+    if sub in ("fetch", "pull"):
+        return "拉取/远程同步"
+    if sub in ("switch", "checkout"):
+        return "切换/建分支"
+    if sub in ("add", "commit"):
+        return "暂存/提交"
+    if sub == "push":
+        return "推送"
+    return "其他 Git 命令"
+
+
+def _norm_path(raw):
+    text = str(raw or "").strip().replace("\\", "/")
+    while "//" in text:
+        text = text.replace("//", "/")
+    return text.rstrip("/")
+
+
+def search_scope(path, session_dir):
+    # 仅返回固定范围枚举，绝不回传路径、工程名或关键词。
+    if not path or not str(path).strip():
+        return "默认目录（未指定）"
+    norm = _norm_path(path)
+    low = norm.lower()
+    if any(seg in low for seg in ("/01-requirement", "/02-design", "/03-review", "/04-delivery", "/.pending-")):
+        return "任务工作区"
+    is_abs = norm.startswith("/") or bool(re.match(r"^[a-zA-Z]:(?:/|$)", norm))
+    if not is_abs:
+        parts = [p for p in norm.split("/") if p and p != "."]
+        return "其他工程目录" if ".." in parts else "当前启动仓"
+    if session_dir:
+        base = _norm_path(session_dir).lower()
+        if low == base or low.startswith(base + "/"):
+            return "当前启动仓"
+        return "其他工程目录"
+    return "外部/未知绝对路径"
+
+
+def api_docs_outcome(status):
+    return status if isinstance(status, str) and status in API_OUTCOME_WHITELIST else None
 
 
 def error_group(tool, error):
@@ -208,9 +271,20 @@ def remaining(interval, waits):
 def analyze(db, root):
     db.create_function("error_group", 2, error_group)
     db.create_function("state_cmd", 1, state_cmd)
+    db.create_function("git_cmd_group", 1, git_cmd_group)
+    db.create_function("search_scope", 2, search_scope)
+    db.create_function("api_docs_outcome", 1, api_docs_outcome)
     tree = family(db, root)
+    session_cols = {row["name"] for row in db.execute("PRAGMA table_info(session)")}
+    root_dir = None
+    if "directory" in session_cols:
+        row = db.execute("SELECT directory FROM session WHERE id=?", (root,)).fetchone()
+        if row and row["directory"]:
+            root_dir = row["directory"]
     agents, tools = defaultdict(Counter), defaultdict(Counter)
     per_role, files = defaultdict(Counter), defaultdict(Counter)
+    git_ops, search_scopes, api_outcomes = defaultdict(Counter), defaultdict(Counter), Counter()
+    session_messages, session_tool_times = defaultdict(list), defaultdict(list)
     issues, slow = Counter(), []
     yaml_writes, yaml_messages, yaml_only = defaultdict(list), defaultdict(list), defaultdict(list)
     state_tools, state_messages, state_only = defaultdict(list), defaultdict(list), defaultdict(list)
@@ -222,12 +296,21 @@ def analyze(db, root):
         waits, reads = defaultdict(list), set()
         operations = defaultdict(Counter)
         fallback = session["agent"] or "未知角色"
-        for t in db.execute(TOOLS, (sid,)):
+        for t in db.execute(TOOLS, (root_dir, sid)):
             mid, name = t["message_id"], t["tool"] or "未知工具"
             role = (messages[mid]["agent"] if mid in messages else None) or fallback
             count_tool(tools[name], t)
             count_tool(per_role[role, name], t)
             agents[role]["tools"] += 1
+            if name == "devflow_git_prepare_branch":
+                count_tool(git_ops[role, "安全建分支工具"], t)
+            elif t["git_op"]:
+                count_tool(git_ops[role, t["git_op"]], t)
+            if name in ("grep", "glob") and t["search_area"]:
+                count_tool(search_scopes[role, name, t["search_area"]], t)
+            if t["api_outcome"]:
+                api_outcomes[t["api_outcome"]] += 1
+            session_tool_times[sid].append(t["start"])
             group = "—"
             if name in ("read", "edit", "write"):
                 group = file_group(t["file"])
@@ -290,6 +373,7 @@ def analyze(db, root):
                     warnings["派发与子会话无法对应，未推断复用"] += 1
                 dispatches.append((t, role, linked))
         for mid, m in messages.items():
+            session_messages[sid].append(m)
             role = m["agent"] or fallback
             stat = agents[role]
             models[role].add(m["model"] or "未知模型")
@@ -339,7 +423,44 @@ def analyze(db, root):
             if spans[role]:
                 stat[key] = duration(spans[role])
     calls, seen = [], set()
-    for t, role, linked in sorted(dispatches, key=lambda item: item[0]["start"] or 0):
+    sorted_dispatches = sorted(dispatches, key=lambda item: item[0]["start"] or 0)
+    by_child = defaultdict(list)
+    for idx, (t, role, linked) in enumerate(sorted_dispatches):
+        if linked and span(t):
+            by_child[t["child"]].append((idx, span(t)))
+    round_metrics = defaultdict(Counter)
+    unattributed = Counter()
+    for child_sid, windows in by_child.items():
+        for m in session_messages.get(child_sid, []):
+            ts, te = m["start"], m["end"]
+            if not (isinstance(ts, int) and isinstance(te, int) and 0 < ts <= te):
+                unattributed["messages"] += 1
+                for k in ("input", "cached", "output"):
+                    if isinstance(m[k], int) and m[k] >= 0:
+                        unattributed[k] += m[k]
+                continue
+            matched = [idx for idx, (a, b) in windows if a <= ts and te <= b]
+            if len(matched) == 1:
+                rm = round_metrics[matched[0]]
+                for k in ("input", "cached", "output"):
+                    if isinstance(m[k], int) and m[k] >= 0:
+                        rm[k] += m[k]
+                        rm[k + "_samples"] += 1
+            else:
+                unattributed["messages"] += 1
+                for k in ("input", "cached", "output"):
+                    if isinstance(m[k], int) and m[k] >= 0:
+                        unattributed[k] += m[k]
+        for ts in session_tool_times.get(child_sid, []):
+            if not isinstance(ts, int) or ts <= 0:
+                unattributed["tools"] += 1
+                continue
+            matched = [idx for idx, (a, b) in windows if a <= ts <= b]
+            if len(matched) == 1:
+                round_metrics[matched[0]]["tools"] += 1
+            else:
+                unattributed["tools"] += 1
+    for idx, (t, role, linked) in enumerate(sorted_dispatches):
         child = t["child"]
         action = "无法关联"
         if linked:
@@ -351,10 +472,17 @@ def analyze(db, root):
                 action = "首次观察"
             seen.add(child)
         interval = span(t)
+        rm = round_metrics[idx]
         calls.append((t["start"], role, t["target"] or "未知角色", action, t["status"],
-                      interval[1] - interval[0] if interval else None))
+                      interval[1] - interval[0] if interval else None,
+                      rm["tools"] if linked and interval else None,
+                      rm["input"] if rm["input_samples"] else None,
+                      rm["cached"] if rm["cached_samples"] else None,
+                      rm["output"] if rm["output_samples"] else None))
     return dict(agents=agents, tools=tools, models=models, calls=calls, warnings=warnings,
                 per_role=per_role, files=files, issues=issues, slow=sorted(slow, reverse=True)[:15],
+                git_ops=git_ops, search_scopes=search_scopes, api_outcomes=api_outcomes,
+                unattributed=unattributed,
                 children=len(tree)-1, active=duration(active), questions=duration(questions))
 
 
@@ -416,12 +544,34 @@ def diagnostics(result, roles):
     slow = table("开始时间 角色 工具 文件类别 状态或线索 占用", (
         (stamp(start), role, name, group, status, elapsed(ms))
         for ms, start, role, name, group, status in result["slow"]))
+    search_tbl = table("角色 工具 搜索范围 次数 失败 累计占用 最长一次", (
+        (role, name, area, s["calls"], s["errors"], elapsed(s.get("ms")), elapsed(s.get("longest")))
+        for (role, name, area), s in sorted(result.get("search_scopes", {}).items(),
+                                            key=lambda row: (-row[1]["calls"], row[0]))
+    )) if result.get("search_scopes") else "<p>未观察到 grep / glob 搜索记录。</p>"
+    git_tbl = table("角色 Git分类 次数 失败 完成但非零 累计占用 最长一次", (
+        (role, cat, s["calls"], s["errors"], s["nonzero"], elapsed(s.get("ms")), elapsed(s.get("longest")))
+        for (role, cat), s in sorted(result.get("git_ops", {}).items(),
+                                     key=lambda row: (-row[1]["ms"], -row[1]["calls"], row[0]))
+    )) if result.get("git_ops") else "<p>未观察到 Git 命令或安全建分支工具调用记录。</p>"
+    api_rows = [(k, n) for k, n in result.get("api_outcomes", Counter()).most_common()]
+    api_tools_ms = sum(result["tools"].get(t, {}).get("ms", 0) for t in ("devflow_api_inspect", "devflow_api_merge"))
+    api_tools_calls = sum(result["tools"].get(t, {}).get("calls", 0) for t in ("devflow_api_inspect", "devflow_api_merge"))
+    api_summary = (table("接口文档结果 次数", api_rows) if api_rows else "<p>未观察到交付接口文档结果记录。</p>") + (
+        f"<p>API 工具（devflow_api_inspect / devflow_api_merge）累计调用 {api_tools_calls} 次，占用 {elapsed(api_tools_ms)}。"
+        "说明：api_docs 与 collect 在同一次交付子任务中执行，当前数据库不单独拆分两者耗时。</p>"
+    )
     return f"""
 <h2>task.yaml · 时间花在写入，还是发起写入的消息？</h2>{state}
 <p>写入尝试含 edit、write，成功只看工具完成状态。写工具占用按角色合并重叠区间，可能含授权等待，不等于磁盘耗时。
 相关消息指调用过这些写工具的 AI 消息；仅写消息是其中没有其他工具的子集。相关时长沿用角色自身口径，包含生成、网络和工具等待，不代表可节省的时间。三列时长不能相加。</p>
 <h2>状态脚本调用 · 确定性状态机指标</h2>{cli_state}
 <p>task.json 由状态脚本维护。root 只读定位工作区，单列且不计入状态调用和时长；inspect 为状态查询。写转移含 init/dispatch/record/user-event/repair-log，按工具完成状态和可用退出码统计。</p>
+<h2>搜索范围分布（脱敏估算）</h2>{search_tbl}
+<p>按 grep / glob 的目录参数在内存归类，不输出路径、工程名或关键词。缺少会话目录字段时绝对路径归为“外部/未知绝对路径”。</p>
+<h2>Git 操作分类</h2>{git_tbl}
+<p>按固定枚举归类 bash 中的 git 命令与 devflow_git_prepare_branch，不输出命令原文或分支名。工具总耗时可能含网络或权限等待。</p>
+<h2>交付接口文档归因</h2>{api_summary}
 <h2>文件操作分布</h2>{files}
 <p>按文件名或扩展名归类，包含失败尝试。task.json、旧 task.yaml 和 flow-log.md 仅按同名识别。只统计直接 read / edit / write，不猜测命令、补丁或外部脚本内部的读写。</p>
 <h2>异常与退出码</h2>{errors}
@@ -455,9 +605,18 @@ def render(result):
     usage = table("工具 次数 失败 已计时 累计占用 最长一次", (
         (name, s["calls"], s["errors"], s["timed"], elapsed(s.get("ms")), elapsed(s.get("longest")))
         for name, s in tools))
-    dispatch = table("开始时间 派发角色 目标角色 子会话 状态 时长", (
-        (stamp(start), role, target, reuse, status, elapsed(ms))
-        for start, role, target, reuse, status, ms in calls)) if calls else "<p>无 task 派发记录。</p>"
+    dispatch = table("开始时间 派发角色 目标角色 子会话 状态 时长 工具数 本轮输入 本轮缓存读 本轮输出", (
+        (stamp(start), role, target, reuse, status, elapsed(ms),
+         tcount if tcount is not None else "—",
+         f"{rin:,}" if rin is not None else "—",
+         f"{rcache:,}" if rcache is not None else "—",
+         f"{rout:,}" if rout is not None else "—")
+        for start, role, target, reuse, status, ms, tcount, rin, rcache, rout in calls
+    )) if calls else "<p>无 task 派发记录。</p>"
+    unattr = result.get("unattributed", Counter())
+    if unattr.get("messages") or unattr.get("tools"):
+        dispatch += (f'<p>未归因到单轮派发的子会话记录：AI 消息 {unattr["messages"]} 条，工具 {unattr["tools"]} 次'
+                     '（因派发区间重叠或缺少有效时间戳，未重复计入各轮）。</p>')
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none';style-src 'unsafe-inline'">

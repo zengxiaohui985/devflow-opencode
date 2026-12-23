@@ -344,6 +344,225 @@ def run_state(args):
         return 2
 
 
+def _check_plain_tree(path):
+    """逐层拒绝符号链接与 Windows Junction/Reparse Point。"""
+    p = Path(path)
+    check(p.is_absolute(), f"路径必须为绝对路径：{path}")
+    cur = Path(p.anchor)
+    for part in p.parts[1:]:
+        cur = plain(cur / part)
+    return cur.resolve(strict=True)
+
+
+def _split_base_branch(raw_base):
+    text = (raw_base or "origin/master").strip()
+    check(text and not text.startswith("-"), f"基准分支格式非法：{raw_base}")
+    if "/" in text:
+        remote, branch = text.split("/", 1)
+    else:
+        remote, branch = "origin", text
+    check(re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", remote), f"远程名非法：{remote}")
+    check(branch and not branch.startswith("-") and ".." not in branch and not any(c in branch for c in " \t\r\n~^:?*["),
+          f"基准分支名非法：{branch}")
+    return remote, branch
+
+
+def prepare_branch(args):
+    root = workspace(args.workspace)
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import devflow_state as st
+    probe = st.load_state(root / "task.json")
+
+    def _assert_active_dev_flight():
+        cur_state = st.load_state(root / "task.json")
+        cur_flight = cur_state.get("in_flight") or {}
+        check(cur_state["requirement_id"] == probe["requirement_id"] and Path(cur_state["workspace"]) == root
+              and cur_state.get("status") == "active"
+              and cur_state.get("current_stage") == "DEVELOPMENT_RUNNING"
+              and cur_flight.get("agent") == "devflow-development"
+              and args.execution_id and cur_flight.get("execution_id") == args.execution_id
+              and args.execution_id not in cur_state["aborted_executions"]
+              and not cur_state["pending_verification"] and not cur_state["pending_rename"],
+              "执行已停止、撤销或与本轮开发派发不符")
+        cur_scope = cur_flight.get("scope") or []
+        check(isinstance(cur_scope, list) and args.repo in cur_scope,
+              f"仓库 {args.repo} 不在本轮开发授权范围 in_flight.scope 内")
+        st.verify_design_confirmed_live(root, cur_state, plain, require_repo_manifest=True)
+        return cur_state
+
+    with st.acquire_lock(root.parent, probe["requirement_id"], plain):
+        state = _assert_active_dev_flight()
+        targets = {r["name"]: r for r in (state.get("design_snapshot") or {}).get("repositories") or []}
+        check(args.repo in targets, f"仓库 {args.repo} 不在已确认设计清单中")
+        target = targets[args.repo]
+        dev_branch = str(target.get("development_branch") or "")
+        check(re.match(r"^(?:story_|bugfix_)", dev_branch) and not dev_branch.startswith("-")
+              and ".." not in dev_branch and "@{" not in dev_branch
+              and not any(c in dev_branch for c in " \t\r\n~^:?*[\\"),
+              f"开发分支名不符合规范：{dev_branch}")
+        remote, base_branch = _split_base_branch(target.get("base_branch"))
+        repo_path = _check_plain_tree(target["path"])
+        check(repo_path.is_dir(), f"仓库目录不存在：{repo_path}")
+        # 核对可信目录 / 宿主启动仓真实 Git 根目录 / 受保护目录
+        registry = json.loads(plain(Path(__file__).with_name("devflow-tools.json")).read_bytes())
+        protected = [Path(p).resolve() for p in (registry.get("protected") or []) if p]
+        for prot in protected:
+            check(repo_path != prot and not repo_path.is_relative_to(prot) and not prot.is_relative_to(repo_path),
+                  f"目标仓库位于受保护目录内或包含受保护目录：{repo_path}")
+        trusted_roots = [Path(p).resolve() for p in (registry.get("projects") or []) if p]
+        in_trusted = any(repo_path == tr or repo_path.is_relative_to(tr) for tr in trusted_roots)
+        in_caller = False
+        if args.caller_dir:
+            caller = _check_plain_tree(args.caller_dir)
+            caller_proc = subprocess.run(
+                ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "rev-parse", "--show-toplevel"],
+                cwd=caller, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=10, encoding="utf-8", errors="replace",
+            )
+            if caller_proc.returncode == 0 and caller_proc.stdout.strip():
+                caller_git_root = _check_plain_tree(caller_proc.stdout.strip())
+                in_caller = (caller_git_root == repo_path)
+        check(in_trusted or in_caller, f"仓库 {repo_path} 不在已绑定的可信工程目录或当前启动工程真实 Git 根目录内")
+
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
+           "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",
+           "GIT_ASKPASS": "", "GCM_INTERACTIVE": "Never"}
+    deadline_ms = int(os.environ.get("DEVFLOW_TOOL_DEADLINE_MS", "0") or 0)
+    deadline = (deadline_ms / 1000.0) if deadline_ms else (time.time() + 55)
+
+    def git(*gargs, allow_fail=False):
+        rem = deadline - time.time()
+        if rem <= 0:
+            sys.exit(124)
+        try:
+            proc = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *gargs],
+                                  cwd=repo_path, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  timeout=rem, encoding="utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            sys.exit(124)
+        if not allow_fail and proc.returncode != 0:
+            raw_err = (proc.stderr.strip() or proc.stdout.strip())[:240]
+            safe_err = re.sub(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s@]+@", r"\1[REDACTED]@", raw_err)
+            safe_err = re.sub(r"(?i)(token|password|passwd|secret|authorization|bearer)\s*[:=]\s*\S+", r"\1=[REDACTED]", safe_err)
+            raise ValueError(f"git {' '.join(gargs[:3])} 失败：{safe_err}")
+        return proc
+
+    toplevel = _check_plain_tree(git("rev-parse", "--show-toplevel").stdout.strip())
+    check(toplevel == repo_path, f"实际 Git 根目录 {toplevel} 与设计登记路径 {repo_path} 不一致")
+    check(git("check-ref-format", "--branch", base_branch, allow_fail=True).returncode == 0, f"基准分支名非法：{base_branch}")
+    check(git("check-ref-format", "--branch", dev_branch, allow_fail=True).returncode == 0, f"开发分支名非法：{dev_branch}")
+    remotes = [ln.strip() for ln in git("remote").stdout.splitlines() if ln.strip()]
+    check(remote in remotes, f"仓库未配置目标远程：{remote}")
+
+    git_dir_raw = git("rev-parse", "--git-dir").stdout.strip()
+    git_dir = Path(git_dir_raw) if Path(git_dir_raw).is_absolute() else (repo_path / git_dir_raw)
+    git_lock_present = any((git_dir / name).exists() for name in ("index.lock", "HEAD.lock"))
+    has_conflict_state = any((git_dir / name).exists() for name in ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD"))
+    if git_lock_present or has_conflict_state:
+        return {
+            "ok": True, "repository": args.repo, "path": str(repo_path),
+            "branch_status": "repo_locked_or_in_progress",
+            "git_lock_present": git_lock_present, "has_conflict_state": has_conflict_state,
+            "message": "仓库存在 Git 锁文件或未完成合并/变基状态，停止自动操作，禁止自动删锁",
+        }
+
+    status_lines = [ln for ln in git("status", "--porcelain=v1", "--untracked-files=all").stdout.splitlines() if ln]
+    worktree_clean = len(status_lines) == 0
+    current_branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    head_proc = git("rev-parse", "--verify", "--quiet", "HEAD", allow_fail=True)
+    local_head = head_proc.stdout.strip() if head_proc.returncode == 0 else None
+    local_dev_proc = git("rev-parse", "--verify", "--quiet", f"refs/heads/{dev_branch}", allow_fail=True)
+    local_dev_sha = local_dev_proc.stdout.strip() if local_dev_proc.returncode == 0 else None
+
+    # 精确查询远程基准与开发分支（不拉全量分支列表）
+    ls_out = git("ls-remote", "--heads", "--refs", "--", remote,
+                 f"refs/heads/{base_branch}", f"refs/heads/{dev_branch}").stdout
+    remote_refs = {}
+    for line in ls_out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and re.fullmatch("[0-9a-f]{40}", parts[0]):
+            remote_refs[parts[1]] = parts[0]
+    remote_base_sha = remote_refs.get(f"refs/heads/{base_branch}")
+    remote_dev_sha = remote_refs.get(f"refs/heads/{dev_branch}")
+
+    if current_branch == dev_branch:
+        base_anc = None
+        if remote_base_sha and local_head:
+            anc = git("merge-base", "--is-ancestor", remote_base_sha, local_head, allow_fail=True)
+            base_anc = (anc.returncode == 0) if anc.returncode in (0, 1) else None
+        return {
+            "ok": True, "repository": args.repo, "path": str(repo_path),
+            "branch_status": "already_on_branch",
+            "current_branch": current_branch, "development_branch": dev_branch,
+            "local_head": local_head, "remote_base_sha": remote_base_sha,
+            "remote_dev_sha": remote_dev_sha, "worktree_clean": worktree_clean,
+            "dirty_files_count": len(status_lines), "has_conflict_state": False,
+            "base_ancestor_verified": base_anc,
+        }
+
+    if not remote_base_sha:
+        return {
+            "ok": True, "repository": args.repo, "path": str(repo_path),
+            "branch_status": "base_branch_missing",
+            "remote": remote, "base_branch": base_branch, "development_branch": dev_branch,
+            "message": f"远程 {remote} 不存在基准分支 {base_branch}，请确认基准分支",
+        }
+
+    if worktree_clean and local_dev_sha is None and remote_dev_sha is None:
+        refspec = f"refs/heads/{base_branch}:refs/remotes/{remote}/{base_branch}"
+        git("fetch", "--no-tags", "--no-recurse-submodules", "--", remote, refspec)
+        fetched_sha = git("rev-parse", "--verify", f"refs/remotes/{remote}/{base_branch}").stdout.strip()
+        check(re.fullmatch("[0-9a-f]{40}", fetched_sha), "拉取后的远程基准 SHA 无效")
+        # 切换前再次复核远端同名分支、任务活动状态、工作区干净与本地同名分支
+        recheck_remote = git("ls-remote", "--heads", "--refs", "--", remote, f"refs/heads/{dev_branch}").stdout.strip()
+        check(not recheck_remote, f"拉取期间远端已出现同名分支：{dev_branch}")
+        with st.acquire_lock(root.parent, probe["requirement_id"], plain):
+            _assert_active_dev_flight()
+            check(not git("status", "--porcelain=v1", "--untracked-files=all").stdout.strip(), "切换前工作区出现未提交变更")
+            check(git("rev-parse", "--verify", "--quiet", f"refs/heads/{dev_branch}", allow_fail=True).returncode != 0,
+                  f"切换前本地已出现同名分支：{dev_branch}")
+            git("switch", "--no-track", "-c", dev_branch, fetched_sha)
+        after_branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+        after_head = git("rev-parse", "HEAD").stdout.strip()
+        after_clean = not git("status", "--porcelain=v1", "--untracked-files=all").stdout.strip()
+        check(after_branch == dev_branch and after_head == fetched_sha and after_clean,
+              "建分支后现场复核未通过")
+        return {
+            "ok": True, "repository": args.repo, "path": str(repo_path),
+            "branch_status": "created",
+            "current_branch": after_branch, "development_branch": dev_branch,
+            "base_sha": fetched_sha, "local_head": after_head,
+            "worktree_clean": after_clean,
+        }
+
+    ahead_behind = None
+    if local_dev_sha and remote_dev_sha:
+        ab = git("rev-list", "--left-right", "--count", f"{local_dev_sha}...{remote_dev_sha}", allow_fail=True)
+        if ab.returncode == 0 and len(ab.stdout.split()) == 2:
+            a_cnt, b_cnt = ab.stdout.split()
+            ahead_behind = {"local_ahead": int(a_cnt), "remote_ahead": int(b_cnt)}
+    base_anc = None
+    check_sha = local_dev_sha or local_head
+    if remote_base_sha and check_sha:
+        anc = git("merge-base", "--is-ancestor", remote_base_sha, check_sha, allow_fail=True)
+        base_anc = (anc.returncode == 0) if anc.returncode in (0, 1) else None
+    return {
+        "ok": True, "repository": args.repo, "path": str(repo_path),
+        "branch_status": "manual_action_required",
+        "current_branch": current_branch, "development_branch": dev_branch,
+        "local_head": local_head, "local_dev_sha": local_dev_sha,
+        "remote_base_sha": remote_base_sha, "remote_dev_sha": remote_dev_sha,
+        "base_ancestor_verified": base_anc,
+        "ahead_behind": ahead_behind, "worktree_clean": worktree_clean,
+        "dirty_files_count": len(status_lines),
+        "dirty_preview": status_lines[:20],
+        "message": "分支已存在或工作区不干净，请依据上述完整诊断按开发规范处理或转问开发者",
+    }
+
+
 def main():
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")
@@ -369,7 +588,11 @@ def main():
     api = commands.add_parser("api-docs")
     api.add_argument("operation", choices=["inspect", "merge"])
     api.add_argument("workspace")
-    for command in (fetch, report, api):
+    gb = commands.add_parser("git-branch", allow_abbrev=False)
+    gb.add_argument("workspace")
+    gb.add_argument("--repo", required=True)
+    gb.add_argument("--caller-dir")
+    for command in (fetch, report, api, gb):
         command.add_argument("--execution-id")
     state_cmd = commands.add_parser("state")
     state_sub = state_cmd.add_subparsers(dest="state_action", required=True)
@@ -383,9 +606,21 @@ def main():
             return
         if args.action == "state":
             sys.exit(run_state(args))
-        if args.action in ("fetch", "report", "api-docs"):
+        if args.action in ("fetch", "report", "api-docs", "git-branch"):
             if os.name == "nt":
                 bind_windows_job()
+            if args.action == "git-branch":
+                script_dir = str(Path(__file__).resolve().parent)
+                if script_dir not in sys.path:
+                    sys.path.insert(0, script_dir)
+                import devflow_state as st
+                try:
+                    print(json.dumps(prepare_branch(args), ensure_ascii=False))
+                    return
+                except st.StateError as error:
+                    print(json.dumps({"ok": False, "error_code": error.error_code, "message": str(error)},
+                                     ensure_ascii=False), file=sys.stderr)
+                    sys.exit(error.code)
             sys.exit(run_tool(args))
         if args.action == "root":
             result = {"workspace_root": str(configured_root())}

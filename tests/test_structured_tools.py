@@ -202,7 +202,12 @@ time.sleep(10)
         self.assertEqual(ctx["open_questions"], questions)
         self.assertEqual(ctx["read_limits"], result["read_limits"])
         self.assertEqual(saved["revision"], 3)
-        dispatch = dict(expected_revision=saved["revision"], agent="devflow-design")
+        ins_ws = self.call("state_inspect", workspace=ws)
+        req_qs = ins_ws["pending_questions"]
+        dispatch = dict(expected_revision=saved["revision"], agent="devflow-design",
+                        user_event=dict(type="confirm_design_scope", scope_type="sql_only",
+                                        included_features=["需求 专栏"],
+                                        answers=[dict(id=q["id"], answer="已确认") for q in req_qs]))
         self.assertEqual(self.call("state_dispatch", workspace=ws, payload=dispatch)["revision"], 4)
         self.call("state_dispatch", workspace=ws, payload=dispatch, error="REVISION_CONFLICT")
 
@@ -233,6 +238,101 @@ time.sleep(10)
         self.call("state_record", workspace=ws, payload=dict(expected_revision=4, execution_id=execution,
                   agent="devflow-requirement", result=dict(status="failed", requirement_id="123")), error="撤销")
         self.call("fetch", "requirement", workspace=ws, story_id="123", execution_id=execution, error="执行")
+
+    def test_git_prepare_branch_end_to_end_and_guards(self):
+        bare = self.base / "remote.git"
+        repo = self.base / "biz-repo"
+        bare.mkdir()
+        repo.mkdir()
+        for cmd, cwd in [
+            (["git", "init", "--bare", "-q"], bare),
+            (["git", "init", "-q", "-b", "release/v2"], repo),
+            (["git", "config", "user.name", "Tester"], repo),
+            (["git", "config", "user.email", "t@example.com"], repo),
+            (["git", "commit", "-q", "--allow-empty", "-m", "init"], repo),
+            (["git", "remote", "add", "upstream", str(bare)], repo),
+            (["git", "push", "-q", "upstream", "release/v2"], repo),
+        ]:
+            subprocess.run(cmd, cwd=cwd, check=True)
+        base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        # 把 repo 加入临时安装的 devflow-tools.json projects
+        reg_path = self.cfg / "scripts/devflow-tools.json"
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+        reg["projects"] = [str(repo)]
+        reg_path.write_text(json.dumps(reg), encoding="utf-8")
+
+        init = self.call("state_init", payload=dict(source_type="zentao", requirement_id="78155", requirement_title="分支测试"))
+        ws = init["workspace"]
+        ddir = Path(ws) / "02-design"
+        ddir.mkdir()
+        ddoc = ddir / "设计文档.md"
+        ddoc.write_text("# 设计", encoding="utf-8")
+        branch = "story_78155_出生一件事定制化"
+        d_des = self.call("state_dispatch", workspace=ws, payload=dict(
+            expected_revision=1, agent="devflow-design",
+            user_event=dict(type="confirm_design_scope", scope_type="code",
+                            included_features=["F-01"], change_repos=[dict(name="biz-repo", path=str(repo))]),
+        ))
+        r_des = self.call("state_record", workspace=ws, payload=dict(
+            expected_revision=d_des["revision"], execution_id=d_des["execution_id"], agent="devflow-design",
+            result=dict(status="completed", requirement_id="78155", summary="ok", change_type="code",
+                        document=str(ddoc), sql_files=[],
+                        repositories=[dict(name="biz-repo", path=str(repo),
+                                           base_branch="upstream/release/v2", development_branch=branch)]),
+        ))
+        # 空 scope 派发开发，状态机应自动展开非空 in_flight.scope
+        d_dev = self.call("state_dispatch", workspace=ws, payload=dict(
+            expected_revision=r_des["revision"], agent="devflow-development",
+            user_event=dict(type="confirm_design", instruction="批准设计"),
+        ))
+        self.assertEqual(self.call("state_inspect", workspace=ws)["in_flight"]["scope"], ["biz-repo"])
+        # 非开发角色拒绝
+        self.call("git_prepare_branch", role="design", workspace=ws,
+                  execution_id=d_dev["execution_id"], repository_name="biz-repo", error="仅允许")
+        # 伪造 execution_id 拒绝
+        self.call("git_prepare_branch", role="development", workspace=ws,
+                  execution_id="exec-9999-devflow-development", repository_name="biz-repo", error="不符")
+        # 正常从非 origin 多级基准新建中文分支
+        created = self.call("git_prepare_branch", role="development", workspace=ws,
+                            execution_id=d_dev["execution_id"], repository_name="biz-repo")
+        self.assertEqual(created["branch_status"], "created")
+        self.assertEqual(created["development_branch"], branch)
+        self.assertEqual(created["base_sha"], base_sha)
+        # 幂等再次调用命中 already_on_branch
+        again = self.call("git_prepare_branch", role="development", workspace=ws,
+                          execution_id=d_dev["execution_id"], repository_name="biz-repo")
+        self.assertEqual(again["branch_status"], "already_on_branch")
+        self.assertTrue(again["worktree_clean"])
+        self.assertTrue(again["base_ancestor_verified"])
+        # 模拟 .git/index.lock 存在返回 repo_locked_or_in_progress
+        lock_file = repo / ".git/index.lock"
+        lock_file.write_text("locked", encoding="utf-8")
+        try:
+            locked = self.call("git_prepare_branch", role="development", workspace=ws,
+                               execution_id=d_dev["execution_id"], repository_name="biz-repo")
+            self.assertEqual(locked["branch_status"], "repo_locked_or_in_progress")
+            self.assertTrue(lock_file.exists())
+        finally:
+            lock_file.unlink(missing_ok=True)
+        # P1-03：任务 stop 后调用建分支工具必须被拒绝
+        self.call("state_user_event", workspace=ws, payload=dict(
+            expected_revision=d_dev["revision"], type="stop", reason="人工停止",
+        ))
+        self.call("git_prepare_branch", role="development", workspace=ws,
+                  execution_id=d_dev["execution_id"], repository_name="biz-repo", error="停止")
+        # P1-04：宿主从独立嵌套子仓库启动、projects 为空时，不得借目录包含关系操作父仓库
+        nested = repo / "nested"
+        nested.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "master"], cwd=nested, check=True)
+        reg["projects"] = []
+        reg_path.write_text(json.dumps(reg), encoding="utf-8")
+        res_nested = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", str(self.cfg / "scripts/devflow_workspace.py"),
+             "git-branch", ws, "--execution-id", d_dev["execution_id"], "--repo", "biz-repo",
+             "--caller-dir", str(nested)],
+            capture_output=True, text=True, env={**os.environ, "DEVFLOW_WORKSPACE": str(self.root)},
+        )
+        self.assertNotEqual(res_nested.returncode, 0)
 
 
 if __name__ == "__main__":

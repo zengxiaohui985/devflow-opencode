@@ -219,6 +219,78 @@ class InsightsTest(unittest.TestCase):
         self.assertNotEqual(self.run_cli("--list").returncode, 0)
         self.assertFalse(self.path.exists())
 
+    def test_round_tokens_search_scope_git_and_api_privacy(self):
+        db_path = self.directory / "extended.db"
+        with closing(sqlite3.connect(db_path)) as db:
+            db.executescript("""
+                CREATE TABLE session(id TEXT PRIMARY KEY,parent_id TEXT,agent TEXT,title TEXT,
+                                     directory TEXT,time_created INTEGER,time_updated INTEGER);
+                CREATE TABLE message(id TEXT,session_id TEXT,data TEXT);
+                CREATE TABLE part(message_id TEXT,session_id TEXT,data TEXT);
+            """)
+            db.execute("INSERT INTO session VALUES ('root',NULL,'devflow-orchestrator','隐私标题','D:\\\\IdeaProjects\\\\repo-a',1000,9000)")
+            db.execute("INSERT INTO session VALUES ('des','root','devflow-design','子标题','D:\\\\IdeaProjects\\\\repo-a',1100,8000)")
+            db.execute("INSERT INTO session VALUES ('dev','root','devflow-development','子标题','D:\\\\IdeaProjects\\\\repo-a',5000,8500)")
+
+            def msg(mid, sid, agent, s, e, inp=0, cache=0, out=0):
+                data = dict(role="assistant", agent=agent, modelID="m",
+                            time=dict(created=s, completed=e),
+                            tokens=dict(input=inp, output=out, reasoning=0, cache=dict(read=cache, write=0)))
+                db.execute("INSERT INTO message VALUES (?,?,?)", (mid, sid, json.dumps(data)))
+
+            def part(mid, sid, tool, s, e, inp, child=None, status="completed", code=None):
+                st = dict(status=status, time=dict(start=s, end=e), input=inp,
+                          metadata=dict(sessionId=child, exit=code), output="机密正文")
+                db.execute("INSERT INTO part VALUES (?,?,?)", (mid, sid, json.dumps(dict(type="tool", tool=tool, state=st))))
+
+            msg("m_root", "root", "devflow-orchestrator", 1000, 9000, 100, 200, 50)
+            # 同一设计子会话两轮非重叠派发 + 一条区间外未归因消息
+            part("m_root", "root", "task", 1100, 2000, dict(subagent_type="devflow-design"), child="des")
+            part("m_root", "root", "task", 3000, 4000, dict(subagent_type="devflow-design"), child="des")
+            part("m_root", "root", "task", 5000, 6000, dict(subagent_type="devflow-development"), child="dev")
+            part("m_root", "root", "devflow_state_record", 7000, 7100,
+                 dict(payload=dict(agent="devflow-delivery", result=dict(api_docs_status="not_applicable"))))
+            # P2-02：失败的 record 不得计为 not_applicable
+            part("m_root", "root", "devflow_state_record", 7200, 7300,
+                 dict(payload=dict(agent="devflow-delivery", result=dict(api_docs_status="not_applicable"))),
+                 status="error")
+            msg("d1", "des", "devflow-design", 1200, 1900, 500, 1000, 80)
+            msg("d2", "des", "devflow-design", 3100, 3900, 700, 4000, 90)
+            # P2-01：跨轮消息（结束于 3500 超出第一轮 2000）必须归入未归因，不计入第一轮
+            msg("d_span", "des", "devflow-design", 1500, 3500, 9876, 111, 22)
+            msg("d_out", "des", "devflow-design", 4500, 4600, 999, 888, 77)
+            part("d1", "des", "grep", 1300, 1400, dict(path=r"D:\IdeaProjects\repo-a\src", pattern="SECRET_KEY"))
+            part("d1", "des", "grep", 1450, 1550, dict(path=r"D:\IdeaProjects\other-secret-repo", pattern="SECRET_KEY"))
+            part("d2", "des", "glob", 3200, 3300, dict(path=r"D:\devflow\78155\02-design", pattern="*.md"))
+            part("d2", "des", "glob", 3350, 3400, dict(pattern="*.java"))
+            msg("v1", "dev", "devflow-development", 5100, 5900, 300, 600, 40)
+            part("v1", "dev", "devflow_git_prepare_branch", 5200, 5400, dict(repository_name="secret_repo"))
+            part("v1", "dev", "bash", 5500, 5600, dict(command="git status --porcelain"), code=0)
+            part("v1", "dev", "bash", 5650, 5750, dict(command="git push origin story_secret_branch"), code=1)
+            db.commit()
+
+        with closing(insights.connect(db_path)) as db:
+            data = insights.analyze(db, "root")
+        des_calls = [c for c in data["calls"] if c[2] == "devflow-design"]
+        self.assertEqual(len(des_calls), 2)
+        self.assertEqual((des_calls[0][6], des_calls[0][7], des_calls[0][8]), (2, 500, 1000))
+        self.assertEqual((des_calls[1][6], des_calls[1][7], des_calls[1][8]), (2, 700, 4000))
+        self.assertEqual(data["unattributed"]["messages"], 2)
+        self.assertEqual(data["search_scopes"]["devflow-design", "grep", "当前启动仓"]["calls"], 1)
+        self.assertEqual(data["search_scopes"]["devflow-design", "grep", "其他工程目录"]["calls"], 1)
+        self.assertEqual(data["search_scopes"]["devflow-design", "glob", "任务工作区"]["calls"], 1)
+        self.assertEqual(data["search_scopes"]["devflow-design", "glob", "默认目录（未指定）"]["calls"], 1)
+        self.assertEqual(data["git_ops"]["devflow-development", "安全建分支工具"]["calls"], 1)
+        self.assertEqual(data["git_ops"]["devflow-development", "只读查询"]["calls"], 1)
+        self.assertEqual(data["git_ops"]["devflow-development", "推送"]["nonzero"], 1)
+        self.assertEqual(data["api_outcomes"]["not_applicable"], 1)
+        html = insights.render(data)
+        self.assertIn("搜索范围分布", html)
+        self.assertIn("Git 操作分类", html)
+        self.assertIn("安全建分支工具", html)
+        for leak in ("SECRET_KEY", "other-secret-repo", "secret_repo", "story_secret_branch", "机密正文", "隐私标题"):
+            self.assertNotIn(leak, html)
+
 
 if __name__ == "__main__":
     unittest.main()

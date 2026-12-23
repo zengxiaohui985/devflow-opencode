@@ -223,6 +223,13 @@ def report_metadata(data):
         return ""
     meta = dict(context, review_conclusion=data["review_conclusion"],
                 counts={s: sum(i["severity"] == s for i in data["issues"]) for s in SEVERITIES})
+    if data.get("report_type", "code") == "code" and data.get("api_contract_impact") is not None:
+        impact = data["api_contract_impact"]
+        if impact not in ("changed", "unchanged", "unknown"):
+            raise ValueError(f"api_contract_impact 必须为 changed/unchanged/unknown：{impact}")
+        meta["api_contract_impact"] = impact
+        reason = data.get("api_contract_reason")
+        meta["api_contract_reason"] = str(reason).strip()[:300] if isinstance(reason, str) else ""
     raw = json.dumps(meta, ensure_ascii=False, sort_keys=True).replace("<", "\\u003c")
     return '<script type="application/json" id="devflow-report-meta">' + raw + '</script>'
 

@@ -52,6 +52,7 @@ permission:
     "git remote": allow
     "git fetch origin": allow
     "git ls-remote --heads origin": allow
+    "git ls-remote --heads origin refs/heads/*": allow
     "git switch -- story_*": allow
     "git switch -- bugfix_*": allow
     "git switch --no-track -c story_* origin/*": allow
@@ -80,6 +81,7 @@ permission:
     "git * -f": deny
     "git * -f *": deny
   devflow_kb_read: allow
+  devflow_git_prepare_branch: allow
   external_directory: ask
   task: deny
   question: deny
@@ -120,7 +122,12 @@ permission:
 
 MUST 使用设计指定的完整名称。需求用 `story_<编号或日期>_<需求描述>`，Bug 用 `bugfix_<编号或日期>_<Bug描述>`。无编号时沿用设计首次定名的 yyyyMMdd，例如 `story_20261216_增加判重功能`。不得重算日期、虚构编号或自行改名。
 
-1. 每次开始或恢复开发，先确认目标远程。对已核实的 origin 执行 `git fetch origin`，用 `git ls-remote --heads origin` 和本地引用核对基准及开发分支，避免使用已失效的远程跟踪引用。其他远程只用已核实的实际名称。远程访问失败、引用不一致或分支归属不明时暂停，不使用本地旧代码替代。
+1. 每次开始或恢复开发，**优先调用结构化工具 `devflow_git_prepare_branch`**（仅传 `workspace`、`execution_id`、`repository_name`）。工具按已确认设计自动核对远程与工作区：
+   - 返回 `created`：已从绑定的远程基准 SHA 安全新建并切到开发分支，直接进入下一步；
+   - 返回 `already_on_branch`：已在目标分支，核对 `worktree_clean`、`has_conflict_state` 和 `base_ancestor_verified` 确认安全后继续；
+   - 返回 `base_branch_missing` / `repo_locked_or_in_progress`：立即停止该仓库并汇报；
+   - 返回 `manual_action_required`：直接利用工具一次返回的完整只读诊断（不再重复跑多条探测命令），按下表规则处理或转问开发者。
+   需要直接查询远程分支时，传完整引用（如 `git ls-remote --heads origin refs/heads/master refs/heads/<开发分支>`），避免拉取全量远程分支列表。
 2. 仅在确认安全时按下表操作。已有开发分支不合并基准分支，不改变它的上游关系。当前已在正确分支时不重复切换。
 
 | 开发分支状态 | 处理 |

@@ -74,7 +74,8 @@ class StateMachineTests(unittest.TestCase):
         self.git(name, "commit", "-qm", "测试变更")
         return self.git(name, "rev-parse", "HEAD")
 
-    def render(self, ws, name=None, *, failed=False, stamp=1, stale_sql=None):
+    def render(self, ws, name=None, *, failed=False, stamp=1, stale_sql=None,
+               api_contract_impact=None, api_contract_reason=""):
         cfg = self.base / "cfg"
         if not cfg.exists():
             with patch.dict(os.environ, DEVFLOW_API_DOCS=str(self.base / "API")):
@@ -87,6 +88,8 @@ class StateMachineTests(unittest.TestCase):
                     issues=[issue] if failed else [], review_conclusion="评审不通过" if failed else "评审通过")
         if name:
             data.update(repository_name=name, development_branch="story_72474_dup")
+            if api_contract_impact is not None:
+                data.update(api_contract_impact=api_contract_impact, api_contract_reason=api_contract_reason)
         else:
             data.update(report_type="sql", sql_files=[dict(file=p.name, dialect="MySQL", statements=[
                 dict(line=1, title="建表", sql=stale_sql or p.read_text(encoding="utf-8"), issue_ids=["1"] if failed else [])])
@@ -196,12 +199,21 @@ class StateMachineTests(unittest.TestCase):
         self.assertTrue((ws / "task.json").is_file())
         self.assertEqual(r2["revision"], 3)
 
-        # 3. dispatch design (round 1)
+        # 3. dispatch design (round 1, 合并 confirm_design_scope 与需求待确认问题答复)
+        req_qs = self.run_state("inspect", ws)["pending_questions"]
         r3 = self.run_state("dispatch", ws, {
             "expected_revision": 3,
             "agent": "devflow-design",
             "action": "design",
             "scope": ["72474"],
+            "user_event": {
+                "type": "confirm_design_scope",
+                "scope_type": "mixed",
+                "included_features": [{"feature_id": "F-01", "title": "判重功能"}],
+                "change_repos": [{"name": "proxy-a", "path": str(self.base / "proxy-a")},
+                                 {"name": "service-b", "path": str(self.base / "service-b")}],
+                "answers": [{"id": q["id"], "answer": "已明确"} for q in req_qs],
+            },
         })
         self.assertIsNone(r3["trusted_task_id"])
 
@@ -231,7 +243,7 @@ class StateMachineTests(unittest.TestCase):
         ctx = self.run_state("inspect", ws)["requirement_context"]
         self.assertEqual(ctx["open_questions"], ["阈值默认多少？"])
         self.assertEqual(ctx["read_limits"], ["附件第 2 页无法读取"])
-        self.assertEqual(ctx["answers"][0]["answer"], "默认 85%")
+        self.assertEqual(ctx["answers"][-1]["answer"], "默认 85%")
 
         # 6. record design completed (mixed: 2 repos + 1 SQL -> 自动算快照)
         design_dir = ws / "02-design"
@@ -596,6 +608,10 @@ class StateMachineTests(unittest.TestCase):
         repo = ready_repo("proxy-a")
         target = {k: repo[k] for k in ("name", "path", "development_branch")}
         state.update(change_type="code", design_snapshot={"repositories": [target]},
+                     design_scope={"aligned": True, "scope_type": "code",
+                                   "included_features": [{"feature_id": "F-01", "title": "协议测试", "summary": "协议测试"}],
+                                   "excluded_features": [], "change_repos": [{"name": "proxy-a", "path": target["path"]}],
+                                   "reference_repos": [], "excluded_notes": []},
                      repo_state={"proxy-a": target}, active_agent=agent,
                      in_flight={"execution_id": "exec-0001-" + agent, "agent": agent})
         path.write_text(json.dumps(state), encoding="utf-8")
@@ -816,7 +832,7 @@ class StateMachineTests(unittest.TestCase):
         self.assertFalse(status["pending_path_repair"])
         self.assertTrue(Path(status["artifacts"]["requirement_document"]).is_file())
         self.assertEqual(status["requirement_context"]["open_questions"], payload["result"]["open_questions"])
-        self.assertEqual(status["pending_questions"], [])
+        self.assertNotIn(st.TITLE_QUESTION, status["pending_questions"])
 
     def test_automatic_title_conflict_keeps_extraction(self):
         ws, record = self.pending("已占用")
@@ -1149,7 +1165,8 @@ class StateMachineTests(unittest.TestCase):
         record["result"].update(status="waiting_user", question="确认仓库？")
         self.run_state("record", ws, record)
         self.assertTrue(self.run_state("record", ws, record)["replayed"])
-        self.run_state("dispatch", ws, dict(expected_revision=2, agent="devflow-design"))
+        self.run_state("dispatch", ws, dict(expected_revision=2, agent="devflow-design",
+                                            user_event=dict(type="answer", answer="确认仓库 A")))
         self.run_state("record", ws, record, expect_code=3)
         state = json.loads((ws / "task.json").read_text(encoding="utf-8"))
         self.assertEqual(state["revision"], 3)
@@ -1173,9 +1190,12 @@ class StateMachineTests(unittest.TestCase):
             request.update(scope=["proxy-a"], authorization=dict(instruction="测试授权", actions=actions,
                                                                       scope=["proxy-a"]))
         dispatch = self.run_state("dispatch", ws, request)
+        payload_res = dict(requirement_id="72474", status="completed", summary="已核实交付", actions=actions)
+        if result.get("api_docs_status") == "not_applicable" and "api_docs_reason" not in result:
+            payload_res["api_docs_reason"] = "经核实无前端接口契约变化"
+        payload_res.update(result)
         return self.run_state("record", ws, dict(expected_revision=dispatch["revision"],
-            execution_id=dispatch["execution_id"], agent="devflow-delivery",
-            result=dict(dict(requirement_id="72474", status="completed", actions=actions), **result)), expect)
+            execution_id=dispatch["execution_id"], agent="devflow-delivery", result=payload_res), expect)
 
     def test_api_yes_no_yes(self):
         ws = self.reviewed()
@@ -1318,7 +1338,15 @@ class StateMachineTests(unittest.TestCase):
         self.assertTrue(r1["requirement_id"].startswith("local-"))
         self.assertIsNone(r1["zentao_id"])
 
-        d1 = self.run_state("dispatch", ws, {"expected_revision": 1, "agent": "devflow-design"})
+        d1 = self.run_state("dispatch", ws, {
+            "expected_revision": 1,
+            "agent": "devflow-design",
+            "user_event": {
+                "type": "confirm_design_scope",
+                "scope_type": "sql_only",
+                "included_features": ["仅建表"],
+            },
+        })
         ddir = ws / "02-design"
         ddir.mkdir()
         doc = ddir / "设计文档.md"
@@ -1458,6 +1486,420 @@ class StateMachineTests(unittest.TestCase):
         with st.acquire_lock(self.work, "902", helper.plain):
             err = self.run_state("user-event", ws, {"expected_revision": 1, "type": "pause"}, expect_code=4)
             self.assertEqual(err["error_code"], "LOCK_CONFLICT")
+
+
+    def test_batch_questions_out_of_order_partial_and_no_truncation(self):
+        ws, record = self.flight("design")
+        # 超 800 字符问题拒绝静默截断
+        record["result"].update(status="waiting_user", question="超" * 801)
+        self.run_state("record", ws, record, expect_code=2)
+        # 批量 3 题
+        record["result"].pop("question", None)
+        record["result"]["questions"] = [
+            {"id": "Q1", "question": "问题一", "impact": "范围"},
+            {"id": "Q2", "question": "问题二", "impact": "分支"},
+            {"id": "Q3", "question": "问题三", "impact": "容错"},
+        ]
+        r = self.run_state("record", ws, record)
+        rev = r["revision"]
+        ins = self.run_state("inspect", ws)
+        ids = [q["id"] for q in ins["pending_questions"]]
+        self.assertEqual(len(ids), 3)
+        # 禁止仅传 answered_ids
+        self.run_state("user-event", ws, dict(expected_revision=rev, type="answer", answered_ids=[ids[0]]), expect_code=2)
+        # 多题时不指定 ID 拒绝盲删第 1 项
+        self.run_state("user-event", ws, dict(expected_revision=rev, type="answer", answer="盲答"), expect_code=2)
+        # 超 2000 字符答复拒绝静默截断
+        self.run_state("user-event", ws, dict(expected_revision=rev, type="answer",
+                                              answers=[{"id": ids[1], "answer": "答" * 2001}]), expect_code=2)
+        # 乱序先答 Q2，Q1 与 Q3 必须保留
+        r2 = self.run_state("user-event", ws, dict(expected_revision=rev, type="answer",
+                                                   answers=[{"id": ids[1], "answer": "只改 A 仓"}]))
+        rem = [q["id"] for q in self.run_state("inspect", ws)["pending_questions"]]
+        self.assertEqual(rem, [ids[0], ids[2]])
+        # 未答完禁止续派
+        self.run_state("dispatch", ws, dict(expected_revision=r2["revision"], agent="devflow-design"), expect_code=2)
+        # 补齐 Q1 和 Q3 后允许合并续派
+        self.run_state("dispatch", ws, dict(
+            expected_revision=r2["revision"], agent="devflow-design",
+            user_event=dict(type="answer", answers=[
+                {"id": ids[0], "answer": "不改公告"},
+                {"id": ids[2], "answer": "始终容错"},
+            ]),
+        ))
+        self.assertEqual(self.run_state("inspect", ws)["pending_questions"], [])
+
+    def test_design_scope_gate_invalidate_requirement_and_delivery_waiting_user(self):
+        self.create_repo("repo-a")
+        self.create_repo("repo-b")
+        self.create_repo("ref-gw")
+        repo_a, repo_b, ref_gw = self.base / "repo-a", self.base / "repo-b", self.base / "ref-gw"
+        r1 = self.run_state("init", payload={
+            "source_type": "natural_language",
+            "source_reference": "测试范围前置",
+            "requirement_title": "范围门禁测试",
+            "initial_dispatch": {"agent": "devflow-requirement"},
+        })
+        ws = Path(r1["workspace"])
+        rdir = ws / "01-requirement"
+        rdir.mkdir()
+        rdoc = rdir / "需求说明文档.md"
+        rdoc.write_text("# 需求", encoding="utf-8")
+        r2 = self.run_state("record", ws, {
+            "expected_revision": 1, "execution_id": r1["execution_id"], "agent": "devflow-requirement",
+            "result": {
+                "status": "completed", "requirement_id": r1["requirement_id"], "requirement_title": "范围门禁测试",
+                "summary": "提取 2 个候选功能点", "document": str(rdoc),
+                "candidate_features": [{"feature_id": "F-01", "title": "过滤生育金"}, {"feature_id": "F-02", "title": "公告"}],
+                "attachments": [], "open_questions": ["是否改公告"], "read_limits": [], "reason": None,
+            },
+        })
+        # 中断恢复 inspect 必须回传 candidate_features 和 design_scope
+        ins = self.run_state("inspect", ws)
+        self.assertEqual(len(ins["requirement_context"]["candidate_features"]), 2)
+        self.assertFalse(ins["design_scope"]["aligned"])
+        # 未对齐禁止派设计
+        self.run_state("dispatch", ws, dict(expected_revision=r2["revision"], agent="devflow-design"), expect_code=2)
+        # change_repos 与 reference_repos 重叠被拒
+        self.run_state("user-event", ws, dict(
+            expected_revision=r2["revision"], type="confirm_design_scope", scope_type="code",
+            included_features=["F-01"], change_repos=[{"name": "repo-a", "path": str(repo_a)}],
+            reference_repos=[{"name": "repo-a-alias", "path": str(repo_a)}],
+        ), expect_code=2)
+        # 全部排除不派设计
+        r_ex = self.run_state("user-event", ws, dict(
+            expected_revision=r2["revision"], type="confirm_design_scope", scope_type="excluded_all",
+            included_features=[], excluded_features=["F-01", "F-02"],
+        ))
+        self.assertEqual(r_ex["status"], "stopped")
+        self.run_state("dispatch", ws, dict(expected_revision=r_ex["revision"], agent="devflow-design"), expect_code=2)
+        # 正常确认范围（先答复 open_questions 自动转入的待答问题）并派设计
+        req_qids = [q["id"] for q in self.run_state("inspect", ws)["pending_questions"]]
+        self.assertEqual(len(req_qids), 1)
+        d1 = self.run_state("dispatch", ws, dict(
+            expected_revision=r_ex["revision"], agent="devflow-design",
+            user_event=dict(
+                type="confirm_design_scope", scope_type="code",
+                included_features=["F-02"],
+                excluded_features=["F-01"],
+                change_repos=[{"name": "repo-a", "path": str(repo_a)}, {"name": "repo-b", "path": str(repo_b)}],
+                reference_repos=[{"name": "ref-gw", "path": str(ref_gw)}],
+                excluded_notes=["不涉及其他工程"],
+                answers=[{"id": req_qids[0], "answer": "不改公告，Authorization: Bearer DEMO"}],
+            ),
+        ))
+        # 验证功能点保留原始稳定 ID（F-02 不错位成 F-01）且脱敏完整（日志不含答复正文）
+        ins_after = self.run_state("inspect", ws)
+        self.assertEqual(ins_after["design_scope"]["included_features"][0]["feature_id"], "F-02")
+        self.assertEqual(ins_after["design_scope"]["excluded_features"][0]["feature_id"], "F-01")
+        self.assertNotIn("DEMO", (ws / "task.json").read_text(encoding="utf-8"))
+        self.assertNotIn("DEMO", (ws / "logs/flow-log.md").read_text(encoding="utf-8"))
+        ddir = ws / "02-design"
+        ddir.mkdir()
+        ddoc = ddir / "设计文档.md"
+        ddoc.write_text("# 设计", encoding="utf-8")
+        # 交叉错配 repo-a -> repo_b 路径必须被拒（P1-02）
+        self.run_state("record", ws, dict(
+            expected_revision=d1["revision"], execution_id=d1["execution_id"], agent="devflow-design",
+            result=dict(status="completed", requirement_id=r1["requirement_id"], summary="s", change_type="code",
+                        document=str(ddoc), sql_files=[],
+                        repositories=[{"name": "repo-a", "path": str(repo_b), "development_branch": "story_1"}]),
+        ), expect_code=2)
+        # 合法只含 repo-a 通过，且 ref-gw 不进入 repo_state
+        r_des = self.run_state("record", ws, dict(
+            expected_revision=d1["revision"], execution_id=d1["execution_id"], agent="devflow-design",
+            result=dict(status="completed", requirement_id=r1["requirement_id"], summary="s", change_type="code",
+                        document=str(ddoc), sql_files=[],
+                        repositories=[{"name": "repo-a", "path": str(repo_a), "development_branch": "story_1"}]),
+        ))
+        self.assertEqual(list(self.run_state("inspect", ws)["repo_state"].keys()), ["repo-a"])
+        # invalidate_requirement 后：既不能派设计，也不能重新 confirm_design 复活旧设计（P1-01）
+        r_inv = self.run_state("user-event", ws, dict(
+            expected_revision=r_des["revision"], type="invalidate_requirement", reason="需求变更重提",
+        ))
+        self.run_state("dispatch", ws, dict(expected_revision=r_inv["revision"], agent="devflow-design"), expect_code=2)
+        self.run_state("dispatch", ws, dict(
+            expected_revision=r_inv["revision"], agent="devflow-development",
+            user_event=dict(type="confirm_design", instruction="试图复活旧设计"),
+        ), expect_code=2)
+
+    def test_delivery_waiting_user_persists_question_across_inspect(self):
+        ws = self.reviewed(sql=False)
+        ins0 = self.run_state("inspect", ws)
+        d = self.run_state("dispatch", ws, dict(expected_revision=ins0["revision"], agent="devflow-delivery",
+                                                actions=["api_docs", "collect"]))
+        r = self.run_state("record", ws, dict(
+            expected_revision=d["revision"], execution_id=d["execution_id"], agent="devflow-delivery",
+            result=dict(requirement_id="72474", actions=["api_docs", "collect"], status="waiting_user",
+                        summary="缺代理归属", api_docs_status="blocked", collect_status="completed",
+                        question="请确认对外代理工程名与路径前缀？", repositories=[], blockers=[
+                            {"action": "api_docs", "object": "global", "reason": "缺代理名"}
+                        ]),
+        ))
+        self.assertEqual(r["status"], "waiting_user")
+        self.assertIn("api_docs", r["next_action"])
+        ins = self.run_state("inspect", ws)
+        self.assertEqual(len(ins["pending_questions"]), 1)
+        self.assertEqual(ins["pending_questions"][0]["agent"], "devflow-delivery")
+        self.assertIn("代理工程名", ins["pending_questions"][0]["question"])
+
+    def test_cross_task_repo_lock_and_dev_verification_git_lock(self):
+        self.create_repo("shared-repo")
+        repo = self.base / "shared-repo"
+        # 任务 1 进入开发在途占用 shared-repo
+        t1 = self.run_state("init", payload=dict(source_type="zentao", requirement_id="80001", requirement_title="任务1"))
+        ws1 = Path(t1["workspace"])
+        (ws1 / "02-design").mkdir()
+        d1doc = ws1 / "02-design/设计文档.md"
+        d1doc.write_text("# D1", encoding="utf-8")
+        d1 = self.run_state("dispatch", ws1, dict(
+            expected_revision=1, agent="devflow-design",
+            user_event=dict(type="confirm_design_scope", scope_type="code",
+                            included_features=["F-01"], change_repos=[dict(name="shared-repo", path=str(repo))]),
+        ))
+        r1 = self.run_state("record", ws1, dict(
+            expected_revision=d1["revision"], execution_id=d1["execution_id"], agent="devflow-design",
+            result=dict(status="completed", requirement_id="80001", summary="s", change_type="code",
+                        document=str(d1doc), sql_files=[],
+                        repositories=[dict(name="shared-repo", path=str(repo), development_branch="story_72474_dup")]),
+        ))
+        dev1 = self.run_state("dispatch", ws1, dict(
+            expected_revision=r1["revision"], agent="devflow-development",
+            user_event=dict(type="confirm_design", instruction="确认"),
+        ))
+        # 任务 2 也试图开发同一个 shared-repo，必须被 LOCK_CONFLICT (exit=4) 拒绝
+        t2 = self.run_state("init", payload=dict(source_type="zentao", requirement_id="80002", requirement_title="任务2"))
+        ws2 = Path(t2["workspace"])
+        (ws2 / "02-design").mkdir()
+        d2doc = ws2 / "02-design/设计文档.md"
+        d2doc.write_text("# D2", encoding="utf-8")
+        d2 = self.run_state("dispatch", ws2, dict(
+            expected_revision=1, agent="devflow-design",
+            user_event=dict(type="confirm_design_scope", scope_type="code",
+                            included_features=["F-01"], change_repos=[dict(name="shared-repo", path=str(repo))]),
+        ))
+        r2 = self.run_state("record", ws2, dict(
+            expected_revision=d2["revision"], execution_id=d2["execution_id"], agent="devflow-design",
+            result=dict(status="completed", requirement_id="80002", summary="s", change_type="code",
+                        document=str(d2doc), sql_files=[],
+                        repositories=[dict(name="shared-repo", path=str(repo), development_branch="story_80002_x")]),
+        ))
+        self.run_state("dispatch", ws2, dict(
+            expected_revision=r2["revision"], agent="devflow-development",
+            user_event=dict(type="confirm_design", instruction="确认"),
+        ), expect_code=4)
+        # 任务 1 中断且仓库存在 .git/index.lock 时，finish_verification 必须返回 waiting_user 而非 active
+        ab = self.run_state("user-event", ws1, dict(
+            expected_revision=dev1["revision"], type="abort_in_flight",
+            execution_id=dev1["execution_id"], session_closed=True, reason="中断",
+        ))
+        lock_file = repo / ".git/index.lock"
+        lock_file.write_text("lock", encoding="utf-8")
+        try:
+            ver = self.run_state("user-event", ws1, dict(
+                expected_revision=ab["revision"], type="verify_pending", execution_id=dev1["execution_id"],
+            ))
+            self.assertEqual(ver["status"], "waiting_user")
+        finally:
+            lock_file.unlink(missing_ok=True)
+
+    def test_api_contract_impact_three_state_gate_and_re_review_preservation(self):
+        # 1. changed 场景（由真实 HTML 凭据写入）：伪报 not_applicable 拒绝；blocked+waiting_user/partial 允许落盘但不完结
+        ws, record = self.review_task(False)
+        report = self.render(ws, "proxy-a", api_contract_impact="changed", api_contract_reason="新增对外错误码")
+        # 回执自带 invalidated=True 被拒（P1-05）
+        bad = json.loads(json.dumps(record))
+        bad["result"].update(review_passed=True, reports=[dict(
+            type="code", repository_name="proxy-a", report_path=str(report),
+            api_contract_impact="changed", invalidated=True,
+        )])
+        self.run_state("record", ws, bad, expect_code=2)
+        record["result"].update(review_passed=True, reports=[dict(
+            type="code", repository_name="proxy-a", report_path=str(report),
+            api_contract_impact="changed", api_contract_reason="新增对外错误码",
+        )])
+        self.run_state("record", ws, record)
+        self.assertEqual(self.run_state("inspect", ws)["review_api_contract_impact"], "changed")
+        # 伪报 not_applicable 被拒
+        ins = self.run_state("inspect", ws)
+        d_del = self.run_state("dispatch", ws, dict(expected_revision=ins["revision"], agent="devflow-delivery",
+                                                    actions=["api_docs", "collect"]))
+        self.run_state("record", ws, dict(
+            expected_revision=d_del["revision"], execution_id=d_del["execution_id"], agent="devflow-delivery",
+            result=dict(requirement_id="72474", actions=["api_docs", "collect"], status="completed",
+                        summary="skip", api_docs_status="not_applicable", collect_status="completed", repositories=[]),
+        ), expect_code=2)
+        # changed 下返回 partial + api_docs_status=blocked + question 仍持久化问题并停在 waiting_user（P1-08）
+        w = self.run_state("record", ws, dict(
+            expected_revision=d_del["revision"], execution_id=d_del["execution_id"], agent="devflow-delivery",
+            result=dict(requirement_id="72474", actions=["api_docs", "collect"], status="partial",
+                        summary="缺代理前缀", api_docs_status="blocked", collect_status="completed",
+                        question="请提供代理前缀？", repositories=[],
+                        blockers=[dict(action="api_docs", object="global", reason="缺代理")]),
+        ))
+        self.assertEqual(w["status"], "waiting_user")
+        self.assertEqual(len(self.run_state("inspect", ws)["pending_questions"]), 1)
+
+    def test_api_contract_impact_unknown_and_html_meta_guard(self):
+        # HTML 无 api_contract_impact 元数据时，回执伪称 unchanged 必须被拒（P1-05）
+        ws, record = self.review_task(False)
+        report = self.render(ws, "proxy-a")
+        bad = json.loads(json.dumps(record))
+        bad["result"].update(review_passed=True, reports=[dict(
+            type="code", repository_name="proxy-a", report_path=str(report), api_contract_impact="unchanged",
+        )])
+        self.run_state("record", ws, bad, expect_code=2)
+        # 正常作为 unknown 记录
+        record["result"].update(review_passed=True, reports=[dict(
+            type="code", repository_name="proxy-a", report_path=str(report),
+        )])
+        self.run_state("record", ws, record)
+        ins2 = self.run_state("inspect", ws)
+        self.assertEqual(ins2["review_api_contract_impact"], "unknown")
+        self.assertEqual(ins2["review_unknown_api_repos"], ["proxy-a"])
+        d2 = self.run_state("dispatch", ws, dict(expected_revision=ins2["revision"], agent="devflow-delivery",
+                                                 actions=["api_docs", "collect"]))
+        # P1-06：summary 非空但缺少专用 api_docs_reason 必须被拒
+        self.run_state("record", ws, dict(
+            expected_revision=d2["revision"], execution_id=d2["execution_id"], agent="devflow-delivery",
+            result=dict(requirement_id="72474", actions=["api_docs", "collect"], status="completed",
+                        summary="已核实交付", api_docs_status="not_applicable", collect_status="completed", repositories=[]),
+        ), expect_code=2)
+        # 提供专用 api_docs_reason 后允许通过
+        ok = self.run_state("record", ws, dict(
+            expected_revision=d2["revision"], execution_id=d2["execution_id"], agent="devflow-delivery",
+            result=dict(requirement_id="72474", actions=["api_docs", "collect"], status="completed",
+                        summary="已核实交付", api_docs_reason="经核实仅改后端过滤逻辑",
+                        api_docs_status="not_applicable", collect_status="completed", repositories=[]),
+        ))
+        self.assertEqual(ok["current_stage"], "WAITING_COMMIT")
+
+    def test_rereview_changed_after_not_applicable_no_deadlock(self):
+        # P0-02 回归：not_applicable -> 重评变为 changed -> 推送记录绝不抛异常死锁 -> 仅提示补 api_docs
+        ws = self.reviewed(sql=False)
+        # 补齐开发就绪结果以便合法触发重评
+        st_path = ws / "task.json"
+        st_data = json.loads(st_path.read_text(encoding="utf-8"))
+        st_data["results"]["development"] = {"status": "completed", "ready_for_review": True, "invalidated": False}
+        rr = ready_repo("proxy-a")
+        st_data["repo_state"]["proxy-a"].update(
+            dev_status="completed", current_branch="story_72474_dup", changed=True, changed_this_round=True,
+            validation=rr["validation"], self_review=rr["self_review"], dev_blockers=[],
+        )
+        st_path.write_text(json.dumps(st_data, ensure_ascii=False), encoding="utf-8")
+        self.delivery(ws, ["api_docs", "collect"], dict(api_docs_status="not_applicable", collect_status="completed"))
+        # 不重新开发，直接重评并得出 changed
+        ins = self.run_state("inspect", ws)
+        rev = self.run_state("dispatch", ws, dict(expected_revision=ins["revision"], agent="devflow-code-review",
+                                                  action="re_review", scope=["proxy-a"]))
+        report = self.render(ws, "proxy-a", stamp=9, api_contract_impact="changed", api_contract_reason="新增字段")
+        self.run_state("record", ws, dict(
+            expected_revision=rev["revision"], execution_id=rev["execution_id"], agent="devflow-code-review",
+            result=dict(status="completed", requirement_id="72474", review_passed=True, reports=[dict(
+                type="code", repository_name="proxy-a", report_path=str(report), api_contract_impact="changed",
+            )]),
+        ))
+        # 确认不兼容的旧 not_applicable 已自动失效为 not_requested，推送可正常落盘不死锁
+        ins2 = self.run_state("inspect", ws)
+        self.assertEqual(ins2["delivery_state"]["api_docs_status"], "not_requested")
+        head = self.git("proxy-a", "rev-parse", "HEAD")
+        d_push = self.run_state("dispatch", ws, dict(
+            expected_revision=ins2["revision"], agent="devflow-delivery", actions=["push"], scope=["proxy-a"],
+            push_mode="existing_local_head",
+            authorization=dict(instruction="推送", actions=["push"], scope=["proxy-a"]),
+        ))
+        r_push = self.run_state("record", ws, dict(
+            expected_revision=d_push["revision"], execution_id=d_push["execution_id"], agent="devflow-delivery",
+            result=dict(requirement_id="72474", actions=["push"], status="completed",
+                        repositories=[dict(name="proxy-a", commit_hash=head, push_status="completed", pushed_head=head)]),
+        ))
+        self.assertEqual(r_push["current_stage"], "DELIVERY_RUNNING")
+        self.assertIn("api_docs", r_push["next_action"])
+
+    def test_concurrent_cross_task_repo_dispatch_mutex(self):
+        # P0-01 回归：真实双进程同时派发同一仓库，只能有 1 个成功、另 1 个 LOCK_CONFLICT (exit=4)
+        self.create_repo("race-repo")
+        repo = self.base / "race-repo"
+        ws_list = []
+        revs = []
+        for rid in ("81001", "81002"):
+            t = self.run_state("init", payload=dict(source_type="zentao", requirement_id=rid, requirement_title="并发" + rid))
+            ws = Path(t["workspace"])
+            (ws / "02-design").mkdir()
+            ddoc = ws / "02-design/设计文档.md"
+            ddoc.write_text("# D", encoding="utf-8")
+            d = self.run_state("dispatch", ws, dict(
+                expected_revision=1, agent="devflow-design",
+                user_event=dict(type="confirm_design_scope", scope_type="code",
+                                included_features=["F-01"], change_repos=[dict(name="race-repo", path=str(repo))]),
+            ))
+            r = self.run_state("record", ws, dict(
+                expected_revision=d["revision"], execution_id=d["execution_id"], agent="devflow-design",
+                result=dict(status="completed", requirement_id=rid, summary="s", change_type="code",
+                            document=str(ddoc), sql_files=[],
+                            repositories=[dict(name="race-repo", path=str(repo), development_branch=f"story_{rid}_r")]),
+            ))
+            ws_list.append(ws)
+            revs.append(r["revision"])
+        procs = []
+        for ws, rev in zip(ws_list, revs):
+            cmd = [sys.executable, "-I", "-B", "-X", "utf8", str(SCRIPT), "state", "dispatch", str(ws)]
+            body = json.dumps(dict(expected_revision=rev, agent="devflow-development",
+                                   user_event=dict(type="confirm_design", instruction="确认")))
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 text=True, env={**os.environ, "DEVFLOW_WORKSPACE": str(self.work)})
+            procs.append((p, body))
+        for p, body in procs:
+            p.stdin.write(body)
+            p.stdin.close()
+        codes = []
+        for p, _ in procs:
+            p.communicate(timeout=15)
+            codes.append(p.returncode)
+        codes.sort()
+        self.assertEqual(codes, [0, 4])
+
+    def test_reset_session_handoff_and_ordinary_reuse(self):
+        ws, record = self.flight("design")
+        record["outer_task_id"] = "ses_old_design"
+        # P2-05：question 配合 questions=[] 允许正常落盘
+        record["result"].update(status="waiting_user", question="确认方案？", questions=[])
+        r1 = self.run_state("record", ws, record)
+        # P2-03：reset_session="false"（字符串）必须被拒
+        self.run_state("dispatch", ws, dict(
+            expected_revision=r1["revision"], agent="devflow-design", reset_session="false",
+            user_event=dict(type="answer", answer="用方案 A"),
+        ), expect_code=2)
+        # 普通答疑默认复用原会话
+        d_reuse = self.run_state("dispatch", ws, dict(
+            expected_revision=r1["revision"], agent="devflow-design",
+            user_event=dict(type="answer", answer="用方案 A"),
+        ))
+        self.assertEqual(d_reuse["trusted_task_id"], "ses_old_design")
+        self.assertIsNone(d_reuse["design_handoff"])
+        # 记录完一次 waiting_user 后尝试对非 design 角色 reset_session 被拒
+        r2 = self.run_state("record", ws, dict(
+            expected_revision=d_reuse["revision"], execution_id=d_reuse["execution_id"], agent="devflow-design",
+            outer_task_id="ses_old_design",
+            result=dict(status="waiting_user", requirement_id="72474", summary="s", question="再确认？"),
+        ))
+        self.run_state("dispatch", ws, dict(
+            expected_revision=r2["revision"], agent="devflow-requirement", reset_session=True,
+            user_event=dict(type="answer", answer="确认"),
+        ), expect_code=2)
+        # design 角色 reset_session=True 清空会话并返回完整 design_handoff（含 rework_reason）
+        d_reset = self.run_state("dispatch", ws, dict(
+            expected_revision=r2["revision"], agent="devflow-design", reset_session=True,
+            reason="开发者推翻旧探索方向",
+            user_event=dict(type="answer", answer="推翻旧方向，重做"),
+        ))
+        self.assertIsNone(d_reset["trusted_task_id"])
+        handoff = d_reset["design_handoff"]
+        self.assertIsNotNone(handoff)
+        self.assertIn("design_scope", handoff)
+        self.assertIn("推翻旧探索方向", handoff["rework_reason"])
+        self.assertEqual(len(handoff["answers"]), 2)
+        self.assertIsNone(self.run_state("inspect", ws)["pending_verification"])
 
 
 if __name__ == "__main__":

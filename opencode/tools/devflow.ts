@@ -16,7 +16,7 @@ const payload = { type: "object", additionalProperties: true, description: "按�
 const story_id = { type: "string", pattern: "^[1-9][0-9]*$", description: "真实禅道编号" }
 const orchestrator = "devflow-orchestrator"
 const windows = process.platform === "win32"
-const limits = { root: 15_000, inspect: 15_000, state: 30_000, report: 60_000, "api-docs": 60_000, fetch: 180_000, "kb-read": 15_000 }
+const limits = { root: 15_000, inspect: 15_000, state: 30_000, report: 60_000, "api-docs": 60_000, fetch: 180_000, "kb-read": 15_000, "git-branch": 60_000 }
 
 function contains(parent, child) {
   const path = relative(parent, child)
@@ -152,6 +152,13 @@ function define(role, description, args, command) {
         if (typeof input.story_id !== "string" || !/^[1-9][0-9]*$/.test(input.story_id)) throw new Error("编号无效")
         argv.push("--story-id", input.story_id)
       }
+      if ("repository_name" in args) {
+        if (typeof input.repository_name !== "string" || !input.repository_name.trim()) throw new Error("缺少仓库名称")
+        argv.push("--repo", input.repository_name)
+      }
+      if (command[0] === "git-branch" && context.directory) {
+        argv.push("--caller-dir", await realpath(context.directory))
+      }
       if ("payload" in args && (!input.payload || typeof input.payload !== "object" || Array.isArray(input.payload))) {
         throw new Error("payload 必须是 JSON 对象")
       }
@@ -180,3 +187,8 @@ export const fetch = define("devflow-requirement", "按任务编号读取禅道�
 export const report = define("devflow-code-review", "按报告协议生成单份代码或 SQL 评审 HTML", { workspace, payload, execution_id }, ["report"])
 export const api_inspect = define("devflow-delivery", "按接口协议只读定位单篇与合并件", { workspace, payload }, ["api-docs", "inspect"])
 export const api_merge = define("devflow-delivery", "按接口协议维护本次变化的单篇并合并", { workspace, payload, execution_id }, ["api-docs", "merge"])
+export const git_prepare_branch = define("devflow-development", "按已确认设计安全核对或新建开发分支（仅支持全新干净新建，不执行 commit/push/reset）", {
+  workspace,
+  execution_id,
+  repository_name: { type: "string", description: "已确认设计 repositories 中的仓库名称" },
+}, ["git-branch"])

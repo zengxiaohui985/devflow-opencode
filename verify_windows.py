@@ -286,16 +286,28 @@ def main():
                   "knowledge_binding_and_update failed_verify_preserves_version role_permissions")
             suite("中文定名、路径重写、断电与重名恢复", StateMachineTests,
                   "mixed_windows_path_rewrite rename_crash_before_and_after_move missing_title_and_conflict")
-            suite("Git 只读核实、断网重入与分支不符", StateMachineTests,
+            suite("Git 只读核实、断网重入、同仓并发互斥与分支不符", StateMachineTests,
                   "real_local_git_verify_read_only verify_network_reentry_and_delivery "
-                  "verify_pending_branch_mismatch_clears_lock_without_claiming", "git")
-            suite("结构化工具：中文与五角色权限", ToolTests,
-                  "unicode_roundtrip knowledge_tool_roles_paging_and_startup", "node")
+                  "verify_pending_branch_mismatch_clears_lock_without_claiming "
+                  "cross_task_repo_lock_and_dev_verification_git_lock "
+                  "concurrent_cross_task_repo_dispatch_mutex", "git")
+            suite("范围前置、批量问答、接口三态与会话重建", StateMachineTests,
+                  "batch_questions_out_of_order_partial_and_no_truncation "
+                  "design_scope_gate_invalidate_requirement_and_delivery_waiting_user "
+                  "delivery_waiting_user_persists_question_across_inspect "
+                  "api_contract_impact_three_state_gate_and_re_review_preservation "
+                  "api_contract_impact_unknown_and_html_meta_guard "
+                  "rereview_changed_after_not_applicable_no_deadlock "
+                  "reset_session_handoff_and_ordinary_reuse", "git")
+            suite("结构化工具：中文、建分支与五角色权限", ToolTests,
+                  "unicode_roundtrip knowledge_tool_roles_paging_and_startup "
+                  "git_prepare_branch_end_to_end_and_guards", "node", "git")
             suite("Node 三层进程树超时与取消", ToolTests,
                   "process_tree_deadline process_tree_cancellation", "node")
             run("知识库联接、硬链接与非法路径", lambda: links(base))
-            suite("离线统计、旧 Bash 与隐私", InsightsTest,
-                  "state_cli_metrics_and_privacy structured_exit_codes_exact_private_and_counted_once")
+            suite("离线统计、轮次归因、旧 Bash 与隐私", InsightsTest,
+                  "state_cli_metrics_and_privacy structured_exit_codes_exact_private_and_counted_once "
+                  "round_tokens_search_scope_git_and_api_privacy")
             run("CLI 临时解释器、知识库换绑解绑、跨工程检索", lambda: host(base), ["opencode"])
             # debug agent 也可能在宿主创建会话；本轮模型检查使用独立数据库。
             with patch.dict(os.environ, XDG_DATA_HOME=str(base / "session/DATA")):
