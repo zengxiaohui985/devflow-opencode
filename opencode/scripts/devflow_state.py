@@ -1914,7 +1914,7 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                 }
                 req_pending = []
                 next_rev_id = state["revision"] + 1
-                for idx, oq in enumerate(open_qs[:4], 1):
+                for idx, oq in enumerate(open_qs, 1):
                     qtxt = oq.get("question") if isinstance(oq, dict) else (str(oq) if oq else "")
                     qtxt = sanitize_text(qtxt, 800)
                     if qtxt:

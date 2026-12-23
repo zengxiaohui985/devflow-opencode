@@ -15,7 +15,7 @@ body{--book:1}figure{overflow:auto}table code{white-space:normal}@media screen a
 /* sync */
 nav{flex-wrap:wrap}nav a{white-space:nowrap}figure{scroll-margin-top:64px}figcaption{font-size:14px;color:#52697c}.quick{display:flex;flex-wrap:wrap;gap:8px 18px;margin-top:16px}h4{color:#194463}.quick a{border-bottom:1px solid #8ebbb2}article{min-width:0}@media(max-width:720px){nav{position:static}figure img{min-width:600px}figure#fig2 img{min-width:425px}figure#fig4 img{min-width:970px}}@media print{figure img{min-width:0!important}figure{overflow:visible}.quick{display:none}}</style>
 <body><nav><strong>DevFlow</strong><a href="#section0">总体架构</a><a href="#section3">技术设计</a><a href="#section1">使用手册</a><a href="#section2">维护与验收</a><a href="#section4">知识检索</a></nav><main>
-<header><small>OPENCODE　/　d44504e　/　Windows 真机待验收</small><b>DevFlow 使用与维护手册</b><p>6 个角色 · 8 个 Skill · 12 个结构化工具。正文与四张图均可离线查看，源码与独立图文件链接需要保留仓库目录。</p><div class="quick"><a href="#fig1">01　系统架构</a><a href="#fig2">02　研发流程</a><a href="#fig3">03　评审返工</a><a href="#fig4">04　中断恢复</a><a href="#section2-windows-一键验收">Windows 一键验收</a></div></header>
+<header><small>OPENCODE　/　main　/　Windows 真机待验收</small><b>DevFlow 使用与维护手册</b><p>6 个角色 · 8 个 Skill · 13 个结构化工具。正文与四张图均可离线查看，源码与独立图文件链接需要保留仓库目录。</p><div class="quick"><a href="#fig1">01　系统架构</a><a href="#fig2">02　研发流程</a><a href="#fig3">03　评审返工</a><a href="#fig4">04　中断恢复</a><a href="#section2-windows-一键验收">Windows 一键验收</a></div></header>
 <article id="section0"><h1>DevFlow 总体架构</h1>
 <p><strong>一项需求，一个会话，一份本地进度。</strong> 开发者向总指挥说明目标，五个专业角色依次处理需求、设计、实现、评审和交付。人核查要做的设计，决定何时提交代码。其他环节遇到不能自行判断的问题，才找人补充。</p>
 <h2 id="section0-1-系统由什么组成">1. 系统由什么组成</h2>
@@ -284,8 +284,8 @@ nav{flex-wrap:wrap}nav a{white-space:nowrap}figure{scroll-margin-top:64px}figcap
 </tbody></table></div>
 <p>总指挥不加载专业 Skill。提取只在禅道入口调用获取工具，三类输入都做需求解析；设计、开发、评审按实际语言和场景使用规范；数据库规范由设计与评审使用；评审和交付分别使用报告、接口文档 Skill。具体名称见<a href="#section2">角色与技能对照表</a>。Skill 提供规则和模板，不决定流程是否进入下一阶段。</p>
 <p><code>devflow-tongban-knowledge</code> 由五个专业角色共用。安装器只绑定独立知识库路径，不复制内容。按总索引 INDEX.md 的入口类型读取正文或下一级索引，空类跳过；角色依业务问题跨类取证，不要求所有分类有内容。组件调用才读专项核验规则。提取仅辅助理解；设计在对应段落保留结论、前提和依据；开发及评审核实当前工程或 SQL，交付核对前端可见契约。总指挥、单纯汇总或 Git 动作不检索。六个角色均拒绝通过原生目录、读取和编辑权限直接访问知识库。安装器另外拒绝对祖先目录的整目录搜索请求，不影响同级业务工程。只有五个专业角色可调用 devflow_kb_read，使用库内相对路径；脚本逐层检查路径和链接，排除点开头的项、templates、standards 及非 .md 文件。每页按完整行返回，最多 200 行、16 KiB 原文。请从独立业务目录启动；结构化工具会拒绝与库重叠的启动目录。宿主对工作树内路径可能不做外部目录检查，这些规则不构成系统级沙箱。</p>
-<h3 id="section3-12-个结构化工具的调用范围">12 个结构化工具的调用范围</h3>
-<p>工具名取自 <a href="../opencode/tools/devflow.ts">devflow.ts</a> 的命名导出，统一加 <code>devflow_</code>。以下是调用名，不是终端命令。OpenCode 自带的 <code>task</code>、文件工具和 Bash 不计入这 12 个工具。</p>
+<h3 id="section3-12-个结构化工具的调用范围">13 个结构化工具的调用范围</h3>
+<p>工具名取自 <a href="../opencode/tools/devflow.ts">devflow.ts</a> 的命名导出，统一加 <code>devflow_</code>。以下是调用名，不是终端命令。OpenCode 自带的 <code>task</code>、文件工具和 Bash 不计入这 13 个工具。</p>
 <div class="table"><table>
 <thead>
 <tr>
@@ -771,7 +771,7 @@ python3 -I -B install.py --check
 <li>Markdown：<strong>请处理 D:\specs\需求说明.md，附件在同目录。</strong> 不会因为正文提到了禅道编号就自动访问禅道。</li>
 </ul>
 <h3 id="section1-设计核查时看什么">设计核查时看什么</h3>
-<p>提取完成后自动进入设计。设计角色会核实仓库，必要时请你提供参考代码。回答一个问题不等于整份设计获批。收到设计摘要后打开设计文档及全部 SQL，重点看：</p>
+<p>提取完成后先与开发者对齐候选功能点与仓库范围（单点且明确的需求可直接确认），再进入设计。设计角色仅在已确认范围内查代码并高频澄清，回答问题不等于整份设计获批。收到设计摘要后打开设计文档及全部 SQL，重点看：</p>
 <ol>
 <li>每个功能闭环、条件分支和生效时机是否明确？有没有错误地增加重试或降级？</li>
 <li>仓库、基准分支、开发分支和历史代码复用是否正确？每个改动是否具体到文件、方法、字段、调用和异常结果？</li>
