@@ -26,13 +26,13 @@
 
 ## 企业知识检索
 
-[devflow-tongban-knowledge](skills/devflow-tongban-knowledge/SKILL.md) 从独立知识库的总索引按问题跨类检索，按任务范围逐项核实。只有涉及 SDK 时再读[组件核验规则](skills/devflow-tongban-knowledge/references/component-verification.md)。新增分类不需要修改角色或 Skill。绑定方式见[使用手册](../docs/02-使用手册.md)。
+[devflow-tongban-knowledge](skills/devflow-tongban-knowledge/SKILL.md) 由五个专业角色按需加载，通过 `devflow_kb_read` 从独立库 `INDEX.md` 开始按问题分页查证，按任务范围逐项核实。只有涉及 SDK 时再读[组件核验规则](skills/devflow-tongban-knowledge/references/component-verification.md)。新增分类不需要修改角色或 Skill。绑定方式见[使用手册](../docs/02-使用手册.md)。
 
 ## 代码与 SQL 评审报告
 
-[devflow-tongban-code-review-report](skills/devflow-tongban-code-review-report/SKILL.md) 将已完成的评审结果渲染为本地 HTML。代码仍按[代码报告格式](skills/devflow-tongban-code-review-report/references/report-data-schema.md)逐仓库生成；独立 SQL 按 [SQL 报告格式](skills/devflow-tongban-code-review-report/references/sql-report-data-schema.md)传入 `report_type: sql`，本轮所有文件合成一份逐句报告，不需要仓库或分支。两种输入共用命令，可通过标准输入直接生成，无需中间文件。
+[devflow-tongban-code-review-report](skills/devflow-tongban-code-review-report/SKILL.md) 将已完成的评审结果渲染为本地 HTML。代码仍按[代码报告格式](skills/devflow-tongban-code-review-report/references/report-data-schema.md)逐仓库生成；独立 SQL 按 [SQL 报告格式](skills/devflow-tongban-code-review-report/references/sql-report-data-schema.md)传入 `report_type: sql`，本轮所有文件合成一份逐句报告，不需要仓库或分支。两种输入共用渲染器。工作流中必须经 `devflow_report` 生成 HTML 并追加执行凭据；单独运行脚本只能验证渲染效果，不能替代工作流评审回执。
 
-在本目录运行 `python3 -B scripts/test_review_report.py` 可离线验证。OpenCode 接入时需另测两个仓库分别出报告、复评保留历史、报告生成失败时不返回成功。
+在本目录运行 `python3 -B scripts/test_review_report.py` 可离线验证。跨仓报告、复用与失效条件见[技术设计](../docs/04-系统技术设计.md#评审看什么证据)。
 
 ## 前端联调接口文档
 

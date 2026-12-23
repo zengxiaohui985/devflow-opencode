@@ -2,7 +2,11 @@
 
 从业务仓库启动 OpenCode，选择 `devflow-orchestrator`。总指挥协调需求提取、设计、开发、评审和交付。核查设计和授权 Git 提交是两个独立的人工节点。
 
+**验收基线 `d44504e`** · 6 个角色、8 个 Skill、12 个结构化工具。Windows 真机验收尚未完成。见[文档中心](docs/README.md)。
+
 ![系统架构](docs/图示/01-系统架构.svg)
+
+[研发流程](docs/图示/02-研发流程.svg) · [评审返工](docs/图示/03-返工与恢复.svg) · [中断恢复](docs/图示/04-中断恢复.svg)
 
 ## Windows 首次安装
 
@@ -73,4 +77,4 @@ py -3 -I -B .\insights.py --session <主会话ID> --output 'D:\报告\本次分�
 - [维护与验收](docs/03-维护与验收.md) · [变更记录](CHANGELOG.md)
 - [六个 Agent](opencode/agents/) · [八个 Skill](devflow-skills/README.md)
 
-试运行版。Mac 隔离工具验证不代表 Windows 实机或模型端到端测试通过。不要提交凭据、真实需求、评审产物或业务仓库。
+不要提交凭据、真实需求、评审产物或业务仓库。
