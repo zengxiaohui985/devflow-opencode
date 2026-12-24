@@ -459,6 +459,7 @@ class StateMachineTests(unittest.TestCase):
             },
         })
         self.assertEqual(r14["revision"], 15)
+        self.assertEqual(r14["status"], "waiting_user")
         self.assertCountEqual(self.run_state("inspect", ws)["current_review_reports"],
                               list(map(str, (rep_a, rep_b2, rep_sql))))
 
@@ -1718,7 +1719,8 @@ class StateMachineTests(unittest.TestCase):
             type="code", repository_name="proxy-a", report_path=str(report),
             api_contract_impact="changed", api_contract_reason="新增对外错误码",
         )])
-        self.run_state("record", ws, record)
+        r_rev = self.run_state("record", ws, record)
+        self.assertEqual(r_rev["status"], "waiting_user")
         self.assertEqual(self.run_state("inspect", ws)["review_api_contract_impact"], "changed")
         # 伪报 not_applicable 被拒
         ins = self.run_state("inspect", ws)

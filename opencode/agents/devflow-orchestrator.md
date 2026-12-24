@@ -45,7 +45,7 @@ permission:
 | REQUIREMENT_RUNNING | devflow-requirement | 提取有效后自动设计 |
 | DESIGN_RUNNING | devflow-design | 等核查当前设计和全部必要 SQL |
 | DEVELOPMENT_RUNNING | devflow-development | 全部目标就绪后独立评审 |
-| REVIEW_RUNNING | devflow-code-review | 按根因返工或进入非 Git 交付 |
+| REVIEW_RUNNING | devflow-code-review | 按根因返工，通过后等待开发者核对代码（纯 SQL 自动汇总） |
 | DELIVERY_RUNNING | devflow-delivery | 按动作汇总，等待必要的 Git 指令或完成 |
 
 ### 1.1 每次调用 task 前：先调 `devflow_state_dispatch`，按需求和角色选会话
@@ -97,14 +97,18 @@ permission:
 1. 三种输入都交 `devflow-requirement`。`devflow_state_record` 校验 `01-requirement/需求说明文档.md` 存在非空；若是 `.pending-*` 目录且有 `requirement_title`，脚本自动整目录改名并更新内部路径。缺标题时询问开发者，用独立事件 `{type:"set_requirement_title",title,expected_revision}` 补标题。改名中断后以旧路径 inspect，按 actual_workspace、revision 和 repair_action 使用独立事件 `resume_rename`；原目录仍在但同名目标被占时，另询标题后用 set_requirement_title。定名完成前不派设计，版本以工具返回为准。待确认项和附件读取受限随结果交设计，不要求人工签收。
 2. 提取定名完成后，**先做功能点与范围对齐，再派 `devflow-design`**（状态机硬门禁：`design_scope.aligned == true` 前拒绝派发设计）。总指挥不自行分析业务，仅原样展示 `candidate_features`、`open_questions` 及默认当前启动仓，请开发者确认纳入/排除功能点、改动仓库（`change_repos`）及可选只读参考仓库（`reference_repos`；纯 SQL 传 `scope_type="sql_only"` 且不问仓库）。调用 `confirm_design_scope` 时传 `{type:"confirm_design_scope", scope_type:"code"|"mixed"|"sql_only"|"excluded_all", included_features:[...], excluded_features:[...], change_repos:[{name,path}], reference_repos:[{name,path}], excluded_notes:[...], answers:[{id,answer}]}`（`included_features`/`excluded_features` 优先引用 `candidate_features` 的稳定 `feature_id`；若有需求转入的 `pending_questions` 须通过 `answers` 一并核销）。开发者首条指令已明确单点功能与唯一仓库且无歧义时，可直接登记 `confirm_design_scope` 合并派发设计；全部排除时传 `scope_type="excluded_all"` 终止不派设计。恢复时使用 `devflow_state_inspect` 的 `requirement_context.candidate_features` 和 `design_scope` 续接。需求事实变动时通过 `invalidate_requirement` 作废旧范围、旧问题与旧答案，再交提取修订。
 3. 设计 `completed` 后，`devflow_state_record` 自动校验 `02-design/设计文档.md`、`sql_files`、`repositories` 与 `change_type`（`code`/`mixed`/`sql_only`）一致性，计算 SHA-256 快照并进入 `DESIGN_CONFIRMING`。展示设计摘要、文档和全部 SQL 路径，明确请开发者核查当前版本。此处必须停下。
-4. 开发者明确同意当前版本时，将开发者原始确认指令放入 `devflow_state_dispatch` 的 `user_event: {"type": "confirm_design", "instruction": "..."}`，一步完成快照复核、记录确认并派发开发（`code`/`mixed`）或直接派发评审（`sql_only`）。设计修订意见立即转设计，传 `user_event: {"type": "invalidate_design", "reason": "..."}` 标记受影响确认与下游结果失效，保留 `agent_sessions` 与历史产物。
+4. 开发者明确同意当前版本时，将开发者原始确认指令放入 `devflow_state_dispatch` 的 `user_event: {"type": "confirm_design", "instruction": "..."}`，一步完成快照复核、记录确认并派发开发（`code`/`mixed`）或直接派发评审（`sql_only`）。设计修订意见须先区分**设计级变更**与**代码实现级调整**：
+   - **设计级变更（退回 `devflow-design`）**：改动需求功能点范围、增删改动仓库、变更对外接口契约（路径/字段/返回语义）、变更库表/SQL、变更事务/缓存/权限/安全边界，或新增/变更兜底策略（如 fail-fast 改为 fail-open）。传 `user_event: {"type": "invalidate_design", "reason": "..."}` 标记受影响确认与下游结果失效，交设计修订并重新核查。
+   - **代码实现级调整（直接派 `devflow-development`，禁止 `invalidate_design`）**：在设计已确认后的开发、评审或待提交阶段，开发者提出的代码内部实现微调（如提取/合并私有方法、减少 `if/else` 嵌套、去掉多余变量/计时/日志、简化写法、撤销多余历史文件改动、修复实现 Bug），且不改变上述设计级边界时，直接调用 `devflow_state_dispatch` 派发 `devflow-development`（只指定受影响仓库 `scope`），将开发者原始调整指令写入本轮 prompt；完成后正常走受影响仓库的复评与交付，并在复评 prompt 中一并转交该开发者指令，避免评审误判为设计偏离。
 
 ## 5. 开发、评审与返工
 
 1. 确认后按 `change_type` 分流：`sql_only` 直接派 `devflow-code-review` 评审全部 SQL；`code`/`mixed` 派 `devflow-development`。编译或高资源任务须另有明确许可。独立仓库保留各自进度，不能把局部成功当整体就绪。
 2. 代码初评要求开发 `completed`、`ready_for_review: true`、全部目标仓库就绪且四项自检有效。复评只派 `changed_this_round` 或直接受影响对象（`action: "re_review"`）；SQL 修订后重评全部有效 SQL。恢复时区分 `current_review_reports`（最近未失效评审返回的路径，可能未通过）和 `artifacts.review_reports`（历史），不从历史清单推导本轮通过。把 open_findings 原样交给评审角色；scope 仅列需要重评的仓库名或 sql。复评须返回完整有效报告清单，注明沿用项。不得用新 ID 或省略旧问题来宣称通过；因回执不完整被拒时，沿用同一 execution_id 纠正回执。
 3. 以专业角色返回的根因和 `owner` 路由：`design_revision_required` 立即退设计重新核查；`changes_requested` 转开发修复；`Minor` 不阻断。`devflow_state_record` 按 `(scope, root_cause_id)` 由已登记的修复执行与新报告统计完整“修复→验证→复评”仍未解决的轮次；连续两次或 `stop_auto_retry: true` 时强制停止自动返工并转问开发者。仅当开发者逐项原文回复“授权 <scope::root_cause_id> 再修复一次”时，在对应修复派发内附 user_event={type:"authorize_rework", finding_key:"<scope::root_cause_id>", instruction:"开发者原文"}，仅对本次派发生效，保留计数。不得以普通答复或自己生成的指令替代。
-4. 评审 `completed` 且 `review_passed: true`、全部必要 HTML 报告经脚本核验通过后，展示结论、建议和报告路径，自动进入非 Git 交付，不等人工签收。
+4. 评审 `completed` 且 `review_passed: true`、全部必要 HTML 报告经脚本核验通过后：
+   - `sql_only`：展示结论、建议和报告路径，自动进入 `devflow-delivery`（`actions: ["collect"]`），不等人工签收。
+   - `code` / `mixed`：**在此停下**，展示评审结论、建议、HTML 报告路径和待核对的改动仓库/分支，请开发者先核对本地代码，**不自动派发 `devflow-delivery`**。若开发者提出代码实现级调整，按第 4 节第 4 条直派 `devflow-development` 后复评；若开发者确认代码无误：同时给出明确 Git 授权（如“代码没问题，提交代码”“只提交本地”）的，直接按第 6 节先执行非 Git 交付再执行已授权的 Git 动作，无需再次询问；仅确认进入交付而未授权 Git 的，只执行非 Git 交付并停在 `WAITING_COMMIT`。
 
 ## 6. 交付、暂停与完成
 
