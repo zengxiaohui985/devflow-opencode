@@ -1199,9 +1199,30 @@ def cmd_dispatch(workspace_path, configured_root_fn, plain_fn):
         event = payload.get("user_event") or {}
         ensure(isinstance(event, dict), "user_event 必须为对象")
         override = event if event.get("type") == "authorize_rework" else None
+        skip_re_review_event = event if event.get("type") == "skip_re_review" else None
+        skip_re_review_info = None
         if override:
             ensure(agent in ("devflow-development", "devflow-design"), "单次返工授权仅适用于修复角色")
             notes.append(sanitize_text(event.get("instruction")))
+        elif skip_re_review_event:
+            ensure(agent == "devflow-development", "skip_re_review 仅适用于派发 devflow-development 的定向微调")
+            skip_ins = sanitize_text(skip_re_review_event.get("instruction"), 300)
+            skip_kw = ("跳过复评", "不用代码评审", "不用评审", "免复评", "不需要代码评审", "不需要评审", "不复评", "跳过评审")
+            ensure(bool(skip_ins) and any(k in skip_ins for k in skip_kw),
+                   "skip_re_review 必须提供开发者明确跳过复评的原始指令（如“不用代码评审”“跳过复评”）",
+                   code=2, error_code="PRECONDITION_FAILED")
+            prev_rev = state["results"].get("review") or {}
+            ensure(
+                prev_rev.get("review_passed") is True
+                and not prev_rev.get("invalidated")
+                and prev_rev.get("design_version") == state["design_version"]
+                and not state.get("open_findings")
+                and bool(prev_rev.get("reports")),
+                "尚无当前设计版本的有效已通过评审记录（初评不可跳过），禁止使用 skip_re_review",
+                code=2, error_code="PRECONDITION_FAILED",
+            )
+            skip_re_review_info = {"authorized": True, "instruction": skip_ins}
+            notes.append(f"skip_re_review={skip_ins}")
         elif event:
             notes.append(apply_user_event(task_dir, state, event, plain_fn))
         if agent != "devflow-requirement":
@@ -1244,7 +1265,9 @@ def cmd_dispatch(workspace_path, configured_root_fn, plain_fn):
                     or any(state["repo_state"][name].get(key) for name in affected
                            for key in ("commit_status", "commit_hash", "push_status", "pushed_head"))):
                 reset_delivery(state, affected)
-            if previous and not previous.get("invalidated"):
+            if skip_re_review_info:
+                skip_re_review_info["scope"] = scope
+            elif previous and not previous.get("invalidated"):
                 previous["review_passed"] = False
                 for report in previous["reports"]:
                     if report.get("repository_name") in affected:
@@ -1326,6 +1349,7 @@ def cmd_dispatch(workspace_path, configured_root_fn, plain_fn):
             "scope": scope,
             "repair_targets": repairs,
             "rework_authorization": override,
+            "skip_re_review": skip_re_review_info,
             "push_mode": payload.get("push_mode"),
             "push_targets": push_targets,
             "authorization": payload.get("authorization"),
@@ -2038,7 +2062,7 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                 next_action = f"设计阶段状态 {rstatus}，暂停汇报"
 
         elif agent == "devflow-development":
-            if state["results"].get("review", {}).get("review_passed"):
+            if state["results"].get("review", {}).get("review_passed") and not in_flight.get("skip_re_review"):
                 state["results"]["review"]["invalidated"] = True
             ready = result.get("ready_for_review", False)
             ensure(isinstance(ready, bool), "ready_for_review 必须为布尔值")
@@ -2067,9 +2091,10 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                            "不得改变本次开发范围以外的仓库或其变更标识")
                 if r.get("changed_this_round") is True:
                     clear_git(cur)
-                    for old in state["results"].get("review", {}).get("reports", []):
-                        if old.get("repository_name") == name:
-                            old["invalidated"] = True
+                    if not in_flight.get("skip_re_review"):
+                        for old in state["results"].get("review", {}).get("reports", []):
+                            if old.get("repository_name") == name:
+                                old["invalidated"] = True
                 cur["dev_status"] = r.get("status")
                 cur["current_branch"] = r.get("current_branch")
                 cur["changed"] = r.get("changed")
@@ -2092,27 +2117,46 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                 "ready_for_review": ready,
                 "invalidated": False,
             }
+            skip_rev = in_flight.get("skip_re_review")
             if rstatus == "completed" and ready:
-                state["status"] = "active"
-                next_action = "开发就绪，派发 devflow-code-review 独立评审"
-            elif rstatus == "skipped":
-                state["status"] = "blocked"
-                state["last_error"] = "开发角色返回 skipped，请核实设计类型与派发路由"
-                next_action = state["last_error"]
-            elif rstatus == "design_revision_required":
-                state["status"] = "waiting_user"
-                state["last_error"] = sanitize_text(result.get("reason") or result.get("summary"), 300)
-                next_action = "需修订设计，退回 devflow-design 并重新核查"
-            elif rstatus == "waiting_user":
-                state["pending_questions"] = build_pending_questions(
-                    result, state["revision"] + 1, agent, in_flight.get("action") or "implement"
-                )
-                state["status"] = "waiting_user"
-                next_action = "向开发者转问开发问题或编译授权"
+                if skip_rev and state["results"].get("review") and state["results"]["review"].get("review_passed") is True:
+                    state["results"]["review"]["delivery_epoch"] = state["delivery_epoch"]
+                    state["results"]["review"]["re_review_skipped"] = {
+                        "authorized": True,
+                        "instruction": skip_rev.get("instruction"),
+                        "scope": skip_rev.get("scope") or [],
+                        "at": now_iso(),
+                    }
+                    state["status"] = "waiting_user"
+                    next_action = "开发微调已完成（已按开发者明确授权跳过复评），请核对本地代码无误后进入交付"
+                else:
+                    state["status"] = "active"
+                    next_action = "开发就绪，派发 devflow-code-review 独立评审"
             else:
-                state["status"] = rstatus if rstatus in ("blocked", "failed", "stopped") else "blocked"
-                state["last_error"] = sanitize_text(result.get("reason") or result.get("summary"), 300)
-                next_action = f"开发状态 {rstatus}，保留已完成仓库进度并汇报"
+                if skip_rev and state["results"].get("review"):
+                    state["results"]["review"]["review_passed"] = False
+                    state["results"]["review"]["invalidated"] = True
+                    for old in state["results"]["review"].get("reports", []):
+                        if old.get("repository_name") in set(skip_rev.get("scope") or []):
+                            old["invalidated"] = True
+                if rstatus == "skipped":
+                    state["status"] = "blocked"
+                    state["last_error"] = "开发角色返回 skipped，请核实设计类型与派发路由"
+                    next_action = state["last_error"]
+                elif rstatus == "design_revision_required":
+                    state["status"] = "waiting_user"
+                    state["last_error"] = sanitize_text(result.get("reason") or result.get("summary"), 300)
+                    next_action = "需修订设计，退回 devflow-design 并重新核查"
+                elif rstatus == "waiting_user":
+                    state["pending_questions"] = build_pending_questions(
+                        result, state["revision"] + 1, agent, in_flight.get("action") or "implement"
+                    )
+                    state["status"] = "waiting_user"
+                    next_action = "向开发者转问开发问题或编译授权"
+                else:
+                    state["status"] = rstatus if rstatus in ("blocked", "failed", "stopped") else "blocked"
+                    state["last_error"] = sanitize_text(result.get("reason") or result.get("summary"), 300)
+                    next_action = f"开发状态 {rstatus}，保留已完成仓库进度并汇报"
 
         elif agent == "devflow-code-review":
             reports = result.get("reports") or []

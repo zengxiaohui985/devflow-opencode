@@ -1933,5 +1933,57 @@ class StateMachineTests(unittest.TestCase):
         self.assertIsNone(d_rev2["trusted_task_id"])
         self.assertIsNone(d_rev2["design_handoff"])
 
+    def test_skip_re_review_requires_passed_review_and_explicit_instruction(self):
+        # 1. 初评未通过前禁止跳过复评
+        ws = self.reviewed(False)
+        ins = self.run_state("inspect", ws)
+        repo_path = st.load_state(ws / "task.json")["repo_state"]["proxy-a"]["path"]
+        # 含糊指令（如“好的”）被拒
+        self.run_state("dispatch", ws, dict(
+            expected_revision=ins["revision"], agent="devflow-development", scope=["proxy-a"],
+            user_event=dict(type="skip_re_review", instruction="好的，改一下日志"),
+        ), expect_code=2)
+        # 2. 已有已通过评审 + 开发者明确“不用代码评审”，允许跳过复评并直接进入交付
+        d_dev = self.run_state("dispatch", ws, dict(
+            expected_revision=ins["revision"], agent="devflow-development", scope=["proxy-a"],
+            user_event=dict(type="skip_re_review", instruction="这个可以直接改动，不用代码评审"),
+        ))
+        r_dev = self.run_state("record", ws, dict(
+            expected_revision=d_dev["revision"], execution_id=d_dev["execution_id"], agent="devflow-development",
+            result=dict(status="completed", requirement_id="72474", summary="微调日志",
+                        ready_for_review=True, design_differences=[],
+                        repositories=[dict(ready_repo("proxy-a"), path=repo_path, changed_this_round=True)]),
+        ))
+        self.assertEqual(r_dev["status"], "waiting_user")
+        state = st.load_state(ws / "task.json")
+        self.assertTrue(state["results"]["review"]["review_passed"])
+        self.assertTrue(state["results"]["review"]["re_review_skipped"]["authorized"])
+        # 可直接派发交付而无需重跑 code-review
+        d_del = self.run_state("dispatch", ws, dict(
+            expected_revision=r_dev["revision"], agent="devflow-delivery", actions=["api_docs", "collect"],
+        ))
+        self.assertEqual(d_del["current_stage"], "DELIVERY_RUNNING")
+        self.run_state("record", ws, dict(
+            expected_revision=d_del["revision"], execution_id=d_del["execution_id"], agent="devflow-delivery",
+            result=dict(requirement_id="72474", actions=["api_docs", "collect"], status="completed",
+                        summary="done", api_docs_status="not_applicable", api_docs_reason="仅微调日志",
+                        collect_status="completed", repositories=[]),
+        ))
+        # 3. 若带 skip_re_review 的开发失败/阻塞，则必须作废旧评审并阻止直接交付
+        ins2 = self.run_state("inspect", ws)
+        d_dev2 = self.run_state("dispatch", ws, dict(
+            expected_revision=ins2["revision"], agent="devflow-development", scope=["proxy-a"],
+            user_event=dict(type="skip_re_review", instruction="再改一行，跳过复评"),
+        ))
+        r_fail = self.run_state("record", ws, dict(
+            expected_revision=d_dev2["revision"], execution_id=d_dev2["execution_id"], agent="devflow-development",
+            result=dict(status="failed", requirement_id="72474", summary="失败",
+                        ready_for_review=False, design_differences=[], repositories=[]),
+        ))
+        self.assertFalse(st.load_state(ws / "task.json")["results"]["review"]["review_passed"])
+        self.run_state("dispatch", ws, dict(
+            expected_revision=r_fail["revision"], agent="devflow-delivery", actions=["api_docs", "collect"],
+        ), expect_code=2)
+
 if __name__ == "__main__":
     unittest.main()
