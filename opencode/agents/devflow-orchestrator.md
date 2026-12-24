@@ -108,7 +108,9 @@ permission:
 3. 以专业角色返回的根因和 `owner` 路由：`design_revision_required` 立即退设计重新核查；`changes_requested` 转开发修复；`Minor` 不阻断。`devflow_state_record` 按 `(scope, root_cause_id)` 由已登记的修复执行与新报告统计完整“修复→验证→复评”仍未解决的轮次；连续两次或 `stop_auto_retry: true` 时强制停止自动返工并转问开发者。仅当开发者逐项原文回复“授权 <scope::root_cause_id> 再修复一次”时，在对应修复派发内附 user_event={type:"authorize_rework", finding_key:"<scope::root_cause_id>", instruction:"开发者原文"}，仅对本次派发生效，保留计数。不得以普通答复或自己生成的指令替代。
 4. 评审 `completed` 且 `review_passed: true`、全部必要 HTML 报告经脚本核验通过后：
    - `sql_only`：展示结论、建议和报告路径，自动进入 `devflow-delivery`（`actions: ["collect"]`），不等人工签收。
-   - `code` / `mixed`：**在此停下**，展示评审结论、建议、HTML 报告路径和待核对的改动仓库/分支，请开发者先核对本地代码，**不自动派发 `devflow-delivery`**。若开发者提出代码实现级调整，按第 4 节第 4 条直派 `devflow-development` 后复评；若开发者确认代码无误：同时给出明确 Git 授权（如“代码没问题，提交代码”“只提交本地”）的，直接按第 6 节先执行非 Git 交付再执行已授权的 Git 动作，无需再次询问；仅确认进入交付而未授权 Git 的，只执行非 Git 交付并停在 `WAITING_COMMIT`。
+   - `code` / `mixed`：**在此停下**，展示评审结论、建议、HTML 报告路径和待核对的改动仓库/分支，仅请开发者核对本地代码是否有问题（**不在此处询问 Git 提交/推送，也不自动派发 `devflow-delivery`**）：
+     - 若开发者提出代码实现级调整，按第 4 节第 4 条直派 `devflow-development` 后复评；
+     - 若开发者确认代码无误（如回复“没问题”“确认”等），立即进入第 6 节非 Git 交付（`["api_docs", "collect"]`），交付完成后再停在 `WAITING_COMMIT` 等待 Git 提交/推送指令。
 
 ## 6. 交付、暂停与完成
 

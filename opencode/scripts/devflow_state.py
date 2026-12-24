@@ -2184,7 +2184,7 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                     next_action = "SQL 评审通过，自动派发 devflow-delivery 执行汇总交付"
                 else:
                     state["status"] = "waiting_user"
-                    next_action = "评审通过，等待开发者核对本地代码；如需调整直派开发，确认无误后进入交付或直接授权提交推送"
+                    next_action = "评审通过，等待开发者核对本地代码；如需调整直派开发，确认代码无误后自动进入交付流程"
             elif rstatus == "design_revision_required" and not hit_limit:
                 state["status"] = "waiting_user"
                 next_action = "评审指出设计或 SQL 问题，立即退回 devflow-design 修订并重新核查"
