@@ -1904,5 +1904,34 @@ class StateMachineTests(unittest.TestCase):
         self.assertIsNone(self.run_state("inspect", ws)["pending_verification"])
 
 
+    def test_code_review_reset_session(self):
+        # code-review 角色也支持 reset_session=True（复评不复用膨胀会话），且不生成 design_handoff
+        ws_rev, rev_rec = self.review_task(False)
+        rep1 = self.render(ws_rev, "proxy-a", failed=True)
+        rev_rec["outer_task_id"] = "ses_old_rev"
+        rev_rec["result"].update(
+            status="changes_requested", review_passed=False,
+            reports=[dict(type="code", repository_name="proxy-a", report_path=str(rep1))],
+            findings=[dict(scope="proxy-a", root_cause_id="rc-1", severity="Major",
+                           state="new", owner="devflow-development", title="fix")],
+        )
+        r_rev1 = self.run_state("record", ws_rev, rev_rec)
+        d_dev = self.run_state("dispatch", ws_rev, dict(
+            expected_revision=r_rev1["revision"], agent="devflow-development", action="fix", scope=["proxy-a"],
+        ))
+        repo_path = st.load_state(ws_rev / "task.json")["repo_state"]["proxy-a"]["path"]
+        r_dev = self.run_state("record", ws_rev, dict(
+            expected_revision=d_dev["revision"], execution_id=d_dev["execution_id"], agent="devflow-development",
+            result=dict(status="completed", requirement_id="72474", summary="fixed",
+                        ready_for_review=True, design_differences=[],
+                        repositories=[dict(ready_repo("proxy-a"), path=repo_path)]),
+        ))
+        d_rev2 = self.run_state("dispatch", ws_rev, dict(
+            expected_revision=r_dev["revision"], agent="devflow-code-review",
+            action="re_review", scope=["proxy-a"], reset_session=True,
+        ))
+        self.assertIsNone(d_rev2["trusted_task_id"])
+        self.assertIsNone(d_rev2["design_handoff"])
+
 if __name__ == "__main__":
     unittest.main()

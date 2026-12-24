@@ -1287,26 +1287,28 @@ def cmd_dispatch(workspace_path, configured_root_fn, plain_fn):
         reset_session = reset_raw
         design_handoff = None
         if reset_session:
-            ensure(agent == "devflow-design", "reset_session 仅允许用于 devflow-design")
-            state["agent_sessions"].pop("devflow-design", None)
-            req_res = state["results"].get("requirement") or {}
-            req_valid = bool(req_res and not req_res.get("invalidated"))
-            des_res = state["results"].get("design") or {}
-            design_handoff = {
-                "requirement_document": state["artifacts"].get("requirement_document") if req_valid else None,
-                "candidate_features": req_res.get("candidate_features", []) if req_valid else [],
-                "attachments": state["artifacts"].get("attachments", []) if req_valid else [],
-                "read_limits": req_res.get("read_limits", []) if req_valid else [],
-                "design_scope": state.get("design_scope"),
-                "answers": [a for a in state.get("answers", []) if not (isinstance(a, dict) and a.get("invalidated"))],
-                "pending_questions": state.get("pending_questions", []),
-                "design_version": state["design_version"],
-                "design_document": state["artifacts"].get("design_document"),
-                "design_valid": bool((state["confirmations"].get("design") or {}).get("valid")),
-                "design_invalidated": bool(des_res.get("invalidated")),
-                "rework_reason": sanitize_text(payload.get("reason") or ("；".join(notes) if notes else ""), 300),
-                "open_findings": state.get("open_findings", {}),
-            }
+            ensure(agent in ("devflow-design", "devflow-code-review"),
+                   "reset_session 仅允许用于 devflow-design 或 devflow-code-review")
+            state["agent_sessions"].pop(agent, None)
+            if agent == "devflow-design":
+                req_res = state["results"].get("requirement") or {}
+                req_valid = bool(req_res and not req_res.get("invalidated"))
+                des_res = state["results"].get("design") or {}
+                design_handoff = {
+                    "requirement_document": state["artifacts"].get("requirement_document") if req_valid else None,
+                    "candidate_features": req_res.get("candidate_features", []) if req_valid else [],
+                    "attachments": state["artifacts"].get("attachments", []) if req_valid else [],
+                    "read_limits": req_res.get("read_limits", []) if req_valid else [],
+                    "design_scope": state.get("design_scope"),
+                    "answers": [a for a in state.get("answers", []) if not (isinstance(a, dict) and a.get("invalidated"))],
+                    "pending_questions": state.get("pending_questions", []),
+                    "design_version": state["design_version"],
+                    "design_document": state["artifacts"].get("design_document"),
+                    "design_valid": bool((state["confirmations"].get("design") or {}).get("valid")),
+                    "design_invalidated": bool(des_res.get("invalidated")),
+                    "rework_reason": sanitize_text(payload.get("reason") or ("；".join(notes) if notes else ""), 300),
+                    "open_findings": state.get("open_findings", {}),
+                }
             notes.append("session_reset=true")
         sess = state["agent_sessions"].get(agent)
         trusted_id = None
