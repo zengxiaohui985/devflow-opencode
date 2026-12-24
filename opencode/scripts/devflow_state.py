@@ -1205,22 +1205,43 @@ def cmd_dispatch(workspace_path, configured_root_fn, plain_fn):
             ensure(agent in ("devflow-development", "devflow-design"), "单次返工授权仅适用于修复角色")
             notes.append(sanitize_text(event.get("instruction")))
         elif skip_re_review_event:
-            ensure(agent == "devflow-development", "skip_re_review 仅适用于派发 devflow-development 的定向微调")
+            ensure(agent in ("devflow-development", "devflow-delivery"),
+                   "skip_re_review 仅适用于派发 devflow-development 微调或 devflow-delivery 事后跳过复评")
             skip_ins = sanitize_text(skip_re_review_event.get("instruction"), 300)
             skip_kw = ("跳过复评", "不用代码评审", "不用评审", "免复评", "不需要代码评审", "不需要评审", "不复评", "跳过评审")
             ensure(bool(skip_ins) and any(k in skip_ins for k in skip_kw),
                    "skip_re_review 必须提供开发者明确跳过复评的原始指令（如“不用代码评审”“跳过复评”）",
                    code=2, error_code="PRECONDITION_FAILED")
             prev_rev = state["results"].get("review") or {}
-            ensure(
-                prev_rev.get("review_passed") is True
-                and not prev_rev.get("invalidated")
-                and prev_rev.get("design_version") == state["design_version"]
-                and not state.get("open_findings")
-                and bool(prev_rev.get("reports")),
-                "尚无当前设计版本的有效已通过评审记录（初评不可跳过），禁止使用 skip_re_review",
-                code=2, error_code="PRECONDITION_FAILED",
-            )
+            if agent == "devflow-development":
+                ensure(
+                    prev_rev.get("review_passed") is True
+                    and not prev_rev.get("invalidated")
+                    and prev_rev.get("design_version") == state["design_version"]
+                    and not state.get("open_findings")
+                    and bool(prev_rev.get("reports")),
+                    "尚无当前设计版本的有效已通过评审记录（初评不可跳过），禁止使用 skip_re_review",
+                    code=2, error_code="PRECONDITION_FAILED",
+                )
+            else:
+                reports = prev_rev.get("reports") or []
+                ensure(
+                    prev_rev.get("status") == "completed"
+                    and prev_rev.get("design_version") == state["design_version"]
+                    and not state.get("open_findings")
+                    and bool(reports)
+                    and all(
+                        isinstance(r, dict)
+                        and r.get("review_conclusion") in ("评审通过", "评审通过，但存在建议修改项")
+                        and isinstance(r.get("report_path"), str)
+                        and Path(r["report_path"]).is_file()
+                        and (not r.get("report_sha256")
+                             or sha256(plain_fn(Path(r["report_path"])).read_bytes()).hexdigest() == r.get("report_sha256"))
+                        for r in reports
+                    ),
+                    "当前设计版本从未正式通过评审或旧评审报告已缺失/篡改（初评不可跳过），禁止使用 skip_re_review",
+                    code=2, error_code="PRECONDITION_FAILED",
+                )
             skip_re_review_info = {"authorized": True, "instruction": skip_ins}
             notes.append(f"skip_re_review={skip_ins}")
         elif event:
@@ -1289,10 +1310,28 @@ def cmd_dispatch(workspace_path, configured_root_fn, plain_fn):
             ensure(isinstance(actions, list) and actions, "派发交付角色必须显式指定 actions")
             ensure(all(isinstance(a, str) for a in actions) and len(set(actions)) == len(actions)
                    and set(actions) <= {"api_docs", "collect", "commit", "push"}, f"非法交付动作：{actions}")
+            verify_design_confirmed_live(task_dir, state, plain_fn)
             rev_res = state["results"].get("review") or {}
+            if skip_re_review_info:
+                if state["change_type"] in ("code", "mixed"):
+                    dev_res = state["results"].get("development") or {}
+                    ensure(dev_res.get("status") == "completed" and dev_res.get("ready_for_review") is True
+                           and not dev_res.get("invalidated"),
+                           "当前开发尚未完成就绪，禁止跳过复评进入交付", code=2, error_code="PRECONDITION_FAILED")
+                    verify_development_ready(state)
+                rev_res["review_passed"] = True
+                rev_res["invalidated"] = False
+                rev_res["delivery_epoch"] = state["delivery_epoch"]
+                for r in rev_res.get("reports", []):
+                    r["invalidated"] = False
+                rev_res["re_review_skipped"] = {
+                    "authorized": True,
+                    "instruction": skip_re_review_info["instruction"],
+                    "scope": sorted(state["repo_state"]),
+                    "at": now_iso(),
+                }
             ensure(rev_res.get("review_passed") is True and not rev_res.get("invalidated"),
                    "评审尚未有效通过，禁止进入交付", code=2, error_code="PRECONDITION_FAILED")
-            verify_design_confirmed_live(task_dir, state, plain_fn)
             ensure(rev_res.get("design_version") == state["design_version"]
                    and rev_res.get("delivery_epoch") == state["delivery_epoch"] and not state["open_findings"],
                    "缺少本轮有效评审，请重新评审")

@@ -100,7 +100,7 @@ permission:
 4. 开发者明确同意当前版本时，将开发者原始确认指令放入 `devflow_state_dispatch` 的 `user_event: {"type": "confirm_design", "instruction": "..."}`，一步完成快照复核、记录确认并派发开发（`code`/`mixed`）或直接派发评审（`sql_only`）。设计修订意见须先区分**设计级变更**与**代码实现级调整**：
    - **设计级变更（退回 `devflow-design`）**：改动需求功能点范围、增删改动仓库、变更对外接口契约（路径/字段/返回语义）、变更库表/SQL、变更事务/缓存/权限/安全边界，或新增/变更兜底策略（如 fail-fast 改为 fail-open）。传 `user_event: {"type": "invalidate_design", "reason": "..."}` 标记受影响确认与下游结果失效，交设计修订并重新核查。
    - **代码实现级调整（直接派 `devflow-development`，禁止 `invalidate_design`）**：在设计已确认后的开发、评审或待提交阶段，开发者提出的代码内部实现微调（如提取/合并私有方法、减少 `if/else` 嵌套、去掉多余变量/计时/日志、简化写法、撤销多余历史文件改动、修复实现 Bug），且不改变上述设计级边界时，直接调用 `devflow_state_dispatch` 派发 `devflow-development`（只指定受影响仓库 `scope`），在 prompt 中明确要求走**定向微调快路径**（分支已就绪时直接局部修改与局部自检，不重跑首次开发全套重流程），并附开发者原始调整指令。
-     - **跳过复评受控授权**：初评永远不可跳过。仅当本需求**已有当前设计版本的有效已通过评审**（`review_passed == true` 且无 `open_findings`），且开发者在本轮消息中**明确说出跳过复评**（如“不用代码评审”“跳过复评”）时，在 `devflow_state_dispatch(devflow-development)` 中附 `user_event: {"type": "skip_re_review", "instruction": "<开发者原始指令>"}`；开发完成后保留上一轮评审结论并停下等待开发者确认进入交付。开发者未明确说跳过时，正常走聚焦复评并在复评 prompt 中一并转交开发者调整指令；总指挥不得自行提议或代为跳过复评。
+     - **跳过复评受控授权**：初评永远不可跳过。仅当本需求**当前设计版本已有有效已通过评审记录**（无未决 `open_findings`），且开发者在本轮消息中**明确说出跳过复评**（如“不用代码评审”“跳过复评”）时：① 事前派发微调可在 `devflow_state_dispatch(devflow-development)` 附 `user_event: {"type": "skip_re_review", "instruction": "<开发者原始指令>"}`；② 若微调已完成（或此前因中断重派导致旧评审失效）且开发者事后明确要求不复评直接进交付，可在 `devflow_state_dispatch(devflow-delivery)` 附同样的 `skip_re_review` 恢复交付资格。开发者未明确说跳过时，正常走聚焦复评并在复评 prompt 中一并转交开发者调整指令；总指挥不得自行提议或代为跳过复评。
 
 ## 5. 开发、评审与返工
 

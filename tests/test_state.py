@@ -1981,9 +1981,27 @@ class StateMachineTests(unittest.TestCase):
                         ready_for_review=False, design_differences=[], repositories=[]),
         ))
         self.assertFalse(st.load_state(ws / "task.json")["results"]["review"]["review_passed"])
+        # 开发未就绪时，即使在 dispatch(devflow-delivery) 传 skip_re_review 也必须拦截
         self.run_state("dispatch", ws, dict(
             expected_revision=r_fail["revision"], agent="devflow-delivery", actions=["api_docs", "collect"],
+            user_event=dict(type="skip_re_review", instruction="不用代码评审，直接进交付"),
         ), expect_code=2)
+        # 4. 重派普通开发完成后，支持在 dispatch(devflow-delivery) 事后传 skip_re_review 恢复放行（复现中断重派场景）
+        d_dev3 = self.run_state("dispatch", ws, dict(
+            expected_revision=r_fail["revision"], agent="devflow-development", scope=["proxy-a"],
+        ))
+        r_dev3 = self.run_state("record", ws, dict(
+            expected_revision=d_dev3["revision"], execution_id=d_dev3["execution_id"], agent="devflow-development",
+            result=dict(status="completed", requirement_id="72474", summary="重试微调成功",
+                        ready_for_review=True, design_differences=[],
+                        repositories=[dict(ready_repo("proxy-a"), path=repo_path, changed_this_round=True)]),
+        ))
+        d_del2 = self.run_state("dispatch", ws, dict(
+            expected_revision=r_dev3["revision"], agent="devflow-delivery", actions=["api_docs", "collect"],
+            user_event=dict(type="skip_re_review", instruction="不用代码评审，直接进入交付阶段"),
+        ))
+        self.assertEqual(d_del2["current_stage"], "DELIVERY_RUNNING")
+        self.assertTrue(st.load_state(ws / "task.json")["results"]["review"]["review_passed"])
 
 if __name__ == "__main__":
     unittest.main()
