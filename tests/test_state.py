@@ -1934,15 +1934,16 @@ class StateMachineTests(unittest.TestCase):
         ws = self.reviewed(False)
         ins = self.run_state("inspect", ws)
         repo_path = st.load_state(ws / "task.json")["repo_state"]["proxy-a"]["path"]
-        # 含糊指令（如“好的”）被拒
-        self.run_state("dispatch", ws, dict(
-            expected_revision=ins["revision"], agent="devflow-development", scope=["proxy-a"],
-            user_event=dict(type="skip_re_review", instruction="好的，改一下日志"),
-        ), expect_code=2)
-        # 2. 已有已通过评审 + 开发者明确“不用代码评审”，允许跳过复评并直接进入交付
+        # 含糊指令（如“好的”）及否定句（如“不要跳过评审”）均被拒
+        for bad_ins in ("好的，改一下日志", "不要跳过评审，先改一下"):
+            self.run_state("dispatch", ws, dict(
+                expected_revision=ins["revision"], agent="devflow-development", scope=["proxy-a"],
+                user_event=dict(type="skip_re_review", instruction=bad_ins),
+            ), expect_code=2)
+        # 2. 已有已通过评审 + 开发者明确口语“无需评审，直接改”，允许跳过复评并直接进入交付
         d_dev = self.run_state("dispatch", ws, dict(
             expected_revision=ins["revision"], agent="devflow-development", scope=["proxy-a"],
-            user_event=dict(type="skip_re_review", instruction="这个可以直接改动，不用代码评审"),
+            user_event=dict(type="skip_re_review", instruction="这个可以直接改动，无需 评审！"),
         ))
         r_dev = self.run_state("record", ws, dict(
             expected_revision=d_dev["revision"], execution_id=d_dev["execution_id"], agent="devflow-development",

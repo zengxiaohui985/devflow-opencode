@@ -106,12 +106,12 @@ permission:
 
 ## 5. 开发、评审与返工
 
-1. 确认后按 `change_type` 分流：`sql_only` 直接派 `devflow-code-review` 评审全部 SQL；`code`/`mixed` 派 `devflow-development`。编译或高资源任务须另有明确许可。独立仓库保留各自进度，不能把局部成功当整体就绪。
+1. 确认后按 `change_type` 分流：`sql_only` 直接派 `devflow-code-review` 评审全部 SQL；`code`/`mixed` 派 `devflow-development`。编译或高资源任务须另有明确许可。独立仓库保留各自进度，不能把局部成功当整体就绪。开发角色无权执行 `git restore`/`reset`/`clean`/`stash` 等还原命令；若开发者要求“丢弃/还原”本地脏改动，**禁止派发 `devflow-development`**，直接给出 `git restore --worktree -- <文件>` 命令请开发者在终端自行执行后再继续。
 2. 代码初评要求开发 `completed`、`ready_for_review: true`、全部目标仓库就绪且四项自检有效。复评只派 `changed_this_round` 或直接受影响对象（`action: "re_review"`）；SQL 修订后重评全部有效 SQL。恢复时区分 `current_review_reports`（最近未失效评审返回的路径，可能未通过）和 `artifacts.review_reports`（历史），不从历史清单推导本轮通过。把 open_findings 原样交给评审角色；scope 仅列需要重评的仓库名或 sql。复评须返回完整有效报告清单，注明沿用项。不得用新 ID 或省略旧问题来宣称通过；因回执不完整被拒时，沿用同一 execution_id 纠正回执。
 3. 以专业角色返回的根因和 `owner` 路由：`design_revision_required` 立即退设计重新核查；`changes_requested` 转开发修复；`Minor` 不阻断。`devflow_state_record` 按 `(scope, root_cause_id)` 由已登记的修复执行与新报告统计完整“修复→验证→复评”仍未解决的轮次；连续两次或 `stop_auto_retry: true` 时强制停止自动返工并转问开发者。仅当开发者逐项原文回复“授权 <scope::root_cause_id> 再修复一次”时，在对应修复派发内附 user_event={type:"authorize_rework", finding_key:"<scope::root_cause_id>", instruction:"开发者原文"}，仅对本次派发生效，保留计数。不得以普通答复或自己生成的指令替代。
 4. 评审 `completed` 且 `review_passed: true`、全部必要 HTML 报告经脚本核验通过后：
    - `sql_only`：展示结论、建议和报告路径，自动进入 `devflow-delivery`（`actions: ["collect"]`），不等人工签收。
-   - `code` / `mixed`：**在此停下**，展示评审结论、建议、HTML 报告路径和待核对的改动仓库/分支，仅请开发者核对本地代码是否有问题（**不在此处询问 Git 提交/推送，也不自动派发 `devflow-delivery`**）：
+   - `code` / `mixed`：**在此停下**，展示评审结论、建议、HTML 报告路径、待核对的改动仓库/分支以及各改动文件的 `+新增/-删除` 行数统计（便于开发者一眼识别是否改动过大），仅请开发者核对本地代码是否有问题（**不在此处询问 Git 提交/推送，也不自动派发 `devflow-delivery`**）：
      - 若开发者提出代码实现级调整，按第 4 节第 4 条直派 `devflow-development` 后复评；
      - 若开发者确认代码无误（如回复“没问题”“确认”等），立即进入第 6 节非 Git 交付（`["api_docs", "collect"]`），交付完成后再停在 `WAITING_COMMIT` 等待 Git 提交/推送指令。
 

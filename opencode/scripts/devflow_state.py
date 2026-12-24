@@ -1208,9 +1208,14 @@ def cmd_dispatch(workspace_path, configured_root_fn, plain_fn):
             ensure(agent in ("devflow-development", "devflow-delivery"),
                    "skip_re_review 仅适用于派发 devflow-development 微调或 devflow-delivery 事后跳过复评")
             skip_ins = sanitize_text(skip_re_review_event.get("instruction"), 300)
-            skip_kw = ("跳过复评", "不用代码评审", "不用评审", "免复评", "不需要代码评审", "不需要评审", "不复评", "跳过评审")
-            ensure(bool(skip_ins) and any(k in skip_ins for k in skip_kw),
-                   "skip_re_review 必须提供开发者明确跳过复评的原始指令（如“不用代码评审”“跳过复评”）",
+            skip_norm = re.sub(r"[\s，。！？、,.!?;；:：]+", "", skip_ins or "")
+            skip_deny = ("不要跳过", "不能跳过", "不可跳过", "别跳过", "必须评审", "必须复评")
+            skip_kw = ("跳过复评", "不用代码评审", "不用评审", "免复评", "不需要代码评审", "不需要评审",
+                       "不复评", "跳过评审", "无需评审", "无需复评", "别评审", "别复评", "不要评审",
+                       "不用再评", "不用再审")
+            ensure(bool(skip_norm) and not any(k in skip_norm for k in skip_deny)
+                   and any(k in skip_norm for k in skip_kw),
+                   "skip_re_review 必须提供开发者明确跳过复评的原始指令（如“不用代码评审”“跳过复评”“无需评审”）",
                    code=2, error_code="PRECONDITION_FAILED")
             prev_rev = state["results"].get("review") or {}
             if agent == "devflow-development":
