@@ -39,6 +39,7 @@ permission:
     "git diff *--ext-diff*": deny
     "git diff *--textconv*": deny
   devflow_report: allow
+  devflow_review_git_snapshot: allow
 ---
 
 # 代码评审
@@ -63,14 +64,12 @@ permission:
 
 ## 2. 独立获取代码变更（纯 SQL 跳过）
 
-1. 初评检查设计指定的改动仓库。开发结果的 changed、changed_this_round 仅用于调度和交叉核对，不以文件清单或自检结论代替实际差异。所有 Git 命令在对应仓库工作目录执行。核实根目录、远程、当前开发分支、HEAD、工作区及冲突状态；分支不符或变更归属不清时暂停该仓库，不切换、不清理。
-2. 优先使用设计指定的远程基准，未指定才用 `origin/master`。origin 下旧设计的裸分支名 main 表示 origin/main。先核对远程名和分支名，只使用已确认的合法引用。执行 `git fetch --no-tags --no-recurse-submodules origin`，再用 `git ls-remote --heads origin refs/heads/<基准分支>`（精确指定目标分支引用，避免拉取全量远程分支列表）和 `git rev-parse --verify refs/remotes/origin/master` 核对基准确实存在且最新。替换为实际远程和基准，前缀只拼一次。不能访问时阻塞，分支不存在时请求开发者明确，不擅自换基准或用旧引用。
-3. 用 `git merge-base --all HEAD refs/remotes/origin/master` 求唯一共同祖先 B。无共同祖先、多结果、历史不全或命令失败时暂停，不猜起点。不要把基准分支后来独立合入的提交算作本次修改。
-4. 用 `git status --porcelain=v1 --untracked-files=all` 核对状态，并以 `git diff --no-ext-diff --no-textconv B --` 一次性获取相对共同祖先 B 的最终已跟踪文件净差异（B 替换为上一步核实的完整提交号）；仅当需要区分分支已有提交与暂存/未暂存层时，才按需补跑 `B HEAD --` 或 `--cached HEAD --`，不重复拉取相同 diff。
-5. 用 `git ls-files --others --exclude-standard` 枚举未跟踪新文件并完整读取。对修改文件实行**分级读取**：
+1. 初评检查设计指定的改动仓库。开发结果的 changed、changed_this_round 仅用于调度和交叉核对，不以文件清单或自检结论代替实际差异。**优先对每个待评仓库调用 1 次结构化工具 `devflow_review_git_snapshot`**（传 `workspace`、`execution_id`、`repository_name`），一次获取真实根目录、当前分支、HEAD、冲突状态、`fetch` 结果、远程基准 SHA、唯一共同祖先 `merge_base`、`status_lines`、`untracked_files`、`changed_files`、`diff_stat` 与最终净差异 `diff`（不再拆成 10+ 条零散 Git bash 命令）。
+2. 核实 `branch_matched` 与 `has_conflict_state`；分支不符、存在冲突/锁、或变更归属不清时暂停该仓库，不切换、不清理。仅当工具不可用、`diff_truncated: true` 需要按单文件查看 diff，或需进一步区分暂存/未暂存层时，才用只读 `git diff --no-ext-diff --no-textconv` 按单文件兜底查询。
+3. 对 `untracked_files` 逐个完整读取。对 `changed_files` 实行**分级读取**：
    - **新增文件与小文件（≤ 300 行）**：完整读取；
    - **修改的存量大文件（> 300 行）**：**禁止从头到尾分段通读全文件**。按 diff 行号区间，仅读取①文件头部声明区（类声明、类级注解、注入字段/常量，通常前 80~120 行；YAML/XML 仅读改动所在配置段）、②diff 命中的**完整方法体**（含方法签名与注解，如 `@Transactional`）、③改了签名/返回值/异常语义时的**直接调用处片段**（用 `grep` 精准定位）。上下文不足以确认某处行为时按需补读对应方法，不得凭猜测下结论，但不得把无关的历史方法全读进上下文。
-6. 无实际改动的仓库不出报告。若设计要求改动却没有实现，先核实是否已有等价实现；确认遗漏则返回缺口，不能静默跳过。输出前重新核对 HEAD、分支、各层差异与新增文件内容，若评审期间变动则重查受影响范围。
+4. 无实际改动的仓库不出报告。若设计要求改动却没有实现，先核实是否已有等价实现；确认遗漏则返回缺口，不能静默跳过。输出前如怀疑评审期间有外部改动，可再调 1 次快照核对。
 
 ## 3. 逐功能点独立判断
 

@@ -334,6 +334,97 @@ time.sleep(10)
         )
         self.assertNotEqual(res_nested.returncode, 0)
 
+    def test_review_git_snapshot_end_to_end(self):
+        remote = self.base / "rev-remote.git"
+        repo = self.base / "rev-repo"
+        subprocess.run(["git", "init", "-q", "--bare", str(remote)], check=True)
+        repo.mkdir()
+        for cmd in (
+            ["git", "init", "-q", "-b", "master"],
+            ["git", "config", "user.name", "Tester"],
+            ["git", "config", "user.email", "tester@example.com"],
+            ["git", "remote", "add", "origin", str(remote)],
+        ):
+            subprocess.run(cmd, cwd=repo, check=True)
+        (repo / "App.java").write_text("class App { int x = 1; }\n", encoding="utf-8")
+        subprocess.run(["git", "add", "App.java"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+        subprocess.run(["git", "push", "-q", "-u", "origin", "master"], cwd=repo, check=True)
+        branch = "story_78156_快照测试"
+        subprocess.run(["git", "switch", "-q", "--no-track", "-c", branch, "origin/master"], cwd=repo, check=True)
+        (repo / "App.java").write_text("class App { int x = 2; }\n", encoding="utf-8")
+        (repo / "NewFile.java").write_text("class NewFile {}\n", encoding="utf-8")
+
+        init = self.call("state_init", payload=dict(
+            source_type="zentao", requirement_id="78156", requirement_title="快照测试",
+            initial_dispatch=dict(agent="devflow-requirement"),
+        ))
+        ws = init["workspace"]
+        req_doc = Path(ws) / "01-requirement/需求说明文档.md"
+        req_doc.parent.mkdir(parents=True, exist_ok=True)
+        req_doc.write_text("# 需求", encoding="utf-8")
+        r_req = self.call("state_record", workspace=ws, payload=dict(
+            expected_revision=init["revision"], execution_id=init["execution_id"], agent="devflow-requirement",
+            result=dict(status="completed", requirement_id="78156", requirement_title="快照测试",
+                        document=str(req_doc), attachments=[], open_questions=[], read_limits=[], summary="ok",
+                        candidate_features=[dict(feature_id="F-01", title="主流程")]),
+        ))
+        ws = r_req["workspace"]
+        d_des = self.call("state_dispatch", workspace=ws, payload=dict(
+            expected_revision=r_req["revision"], agent="devflow-design",
+            user_event=dict(type="confirm_design_scope", scope_type="code",
+                            included_features=["F-01"], change_repos=[dict(name="rev-repo", path=str(repo))]),
+        ))
+        des_doc = Path(ws) / "02-design/设计文档.md"
+        des_doc.parent.mkdir(parents=True, exist_ok=True)
+        des_doc.write_text("# 设计", encoding="utf-8")
+        r_des = self.call("state_record", workspace=ws, payload=dict(
+            expected_revision=d_des["revision"], execution_id=d_des["execution_id"], agent="devflow-design",
+            result=dict(status="completed", requirement_id="78156", change_type="code",
+                        document=str(des_doc), sql_files=[], summary="ok",
+                        repositories=[dict(name="rev-repo", path=str(repo),
+                                           base_branch="origin/master", development_branch=branch)]),
+        ))
+        d_dev = self.call("state_dispatch", workspace=ws, payload=dict(
+            expected_revision=r_des["revision"], agent="devflow-development", scope=["rev-repo"],
+            user_event=dict(type="confirm_design", instruction="确认设计"),
+        ))
+        r_dev = self.call("state_record", workspace=ws, payload=dict(
+            expected_revision=d_dev["revision"], execution_id=d_dev["execution_id"], agent="devflow-development",
+            result=dict(status="completed", requirement_id="78156", summary="done",
+                        ready_for_review=True, design_differences=[],
+                        repositories=[dict(
+                            name="rev-repo", path=str(repo), development_branch=branch,
+                            current_branch=branch, status="completed", changed=True, changed_this_round=True,
+                            validation=dict(static_check=dict(status="passed", evidence="ok"),
+                                            compilation=dict(status="not_run", reason="静态"),
+                                            unit_test=dict(status="not_run", reason="静态")),
+                            self_review=dict(
+                                requirement_coverage=dict(status="passed", evidence="ok"),
+                                design_consistency=dict(status="passed", evidence="ok"),
+                                code_quality=dict(status="passed", evidence="ok"),
+                                security=dict(status="not_applicable", reason="无"),
+                            ),
+                            blockers=[],
+                        )]),
+        ))
+        d_rev = self.call("state_dispatch", workspace=ws, payload=dict(
+            expected_revision=r_dev["revision"], agent="devflow-code-review", scope=["rev-repo"],
+        ))
+        # 非 code-review 角色被拒绝
+        self.call("review_git_snapshot", role="development", workspace=ws,
+                  execution_id=d_rev["execution_id"], repository_name="rev-repo", error="仅允许")
+        # code-review 角色一次拿齐分支、祖先、状态、未跟踪文件与净差异
+        snap = self.call("review_git_snapshot", role="code-review", workspace=ws,
+                         execution_id=d_rev["execution_id"], repository_name="rev-repo")
+        self.assertTrue(snap["ok"])
+        self.assertTrue(snap["branch_matched"])
+        self.assertFalse(snap["has_conflict_state"])
+        self.assertIn("App.java", snap["changed_files"])
+        self.assertIn("NewFile.java", snap["untracked_files"])
+        self.assertIn("int x = 2", snap["diff"])
+        self.assertFalse(snap["diff_truncated"])
+
 
 if __name__ == "__main__":
     unittest.main()

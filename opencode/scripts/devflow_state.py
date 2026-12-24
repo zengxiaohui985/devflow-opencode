@@ -1349,8 +1349,6 @@ def cmd_dispatch(workspace_path, configured_root_fn, plain_fn):
         reset_session = reset_raw
         design_handoff = None
         if reset_session:
-            ensure(agent in ("devflow-design", "devflow-code-review"),
-                   "reset_session 仅允许用于 devflow-design 或 devflow-code-review")
             state["agent_sessions"].pop(agent, None)
             if agent == "devflow-design":
                 req_res = state["results"].get("requirement") or {}

@@ -16,7 +16,7 @@ const payload = { type: "object", additionalProperties: true, description: "按�
 const story_id = { type: "string", pattern: "^[1-9][0-9]*$", description: "真实禅道编号" }
 const orchestrator = "devflow-orchestrator"
 const windows = process.platform === "win32"
-const limits = { root: 15_000, inspect: 15_000, state: 30_000, report: 60_000, "api-docs": 60_000, fetch: 180_000, "kb-read": 15_000, "git-branch": 60_000 }
+const limits = { root: 15_000, inspect: 15_000, state: 30_000, report: 60_000, "api-docs": 60_000, fetch: 180_000, "kb-read": 15_000, "git-branch": 60_000, "review-git": 60_000 }
 
 function contains(parent, child) {
   const path = relative(parent, child)
@@ -192,3 +192,8 @@ export const git_prepare_branch = define("devflow-development", "按已确认设
   execution_id,
   repository_name: { type: "string", description: "已确认设计 repositories 中的仓库名称" },
 }, ["git-branch"])
+export const review_git_snapshot = define("devflow-code-review", "一次性只读获取评审仓库的分支、共同祖先、状态、未跟踪文件与净差异快照", {
+  workspace,
+  execution_id,
+  repository_name: { type: "string", description: "已确认设计 repositories 中的仓库名称" },
+}, ["review-git"])

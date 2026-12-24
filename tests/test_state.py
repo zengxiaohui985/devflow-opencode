@@ -1879,16 +1879,12 @@ class StateMachineTests(unittest.TestCase):
         ))
         self.assertEqual(d_reuse["trusted_task_id"], "ses_old_design")
         self.assertIsNone(d_reuse["design_handoff"])
-        # 记录完一次 waiting_user 后尝试对非 design 角色 reset_session 被拒
+        # 记录完一次 waiting_user 后，其他角色也允许 reset_session=True（清空会话但不生成 design_handoff）
         r2 = self.run_state("record", ws, dict(
             expected_revision=d_reuse["revision"], execution_id=d_reuse["execution_id"], agent="devflow-design",
             outer_task_id="ses_old_design",
             result=dict(status="waiting_user", requirement_id="72474", summary="s", question="再确认？"),
         ))
-        self.run_state("dispatch", ws, dict(
-            expected_revision=r2["revision"], agent="devflow-requirement", reset_session=True,
-            user_event=dict(type="answer", answer="确认"),
-        ), expect_code=2)
         # design 角色 reset_session=True 清空会话并返回完整 design_handoff（含 rework_reason）
         d_reset = self.run_state("dispatch", ws, dict(
             expected_revision=r2["revision"], agent="devflow-design", reset_session=True,

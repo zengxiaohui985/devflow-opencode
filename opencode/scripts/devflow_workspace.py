@@ -563,6 +563,115 @@ def prepare_branch(args):
     }
 
 
+def review_git_snapshot(args):
+    root = workspace(args.workspace)
+    script_dir = str(Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    import devflow_state as st
+    probe = st.load_state(root / "task.json")
+    with st.acquire_lock(root.parent, probe["requirement_id"], plain):
+        cur_state = st.load_state(root / "task.json")
+        cur_flight = cur_state.get("in_flight") or {}
+        check(cur_state["requirement_id"] == probe["requirement_id"] and Path(cur_state["workspace"]) == root
+              and cur_state.get("status") == "active"
+              and cur_state.get("current_stage") == "REVIEW_RUNNING"
+              and cur_flight.get("agent") == "devflow-code-review"
+              and args.execution_id and cur_flight.get("execution_id") == args.execution_id
+              and args.execution_id not in cur_state["aborted_executions"]
+              and not cur_state["pending_verification"] and not cur_state["pending_rename"],
+              "执行已停止、撤销或与本轮评审派发不符")
+        cur_scope = cur_flight.get("scope") or []
+        if cur_scope:
+            check(args.repo in cur_scope, f"仓库 {args.repo} 不在本轮评审范围 in_flight.scope 内")
+        st.verify_design_confirmed_live(root, cur_state, plain)
+        targets = {r["name"]: r for r in (cur_state.get("design_snapshot") or {}).get("repositories") or []}
+        check(args.repo in targets, f"仓库 {args.repo} 不在已确认设计清单中")
+        target = targets[args.repo]
+        expected_branch = str(target.get("development_branch") or "")
+        remote, base_branch = _split_base_branch(target.get("base_branch"))
+        repo_path = _check_plain_tree(target["path"])
+        check(repo_path.is_dir(), f"仓库目录不存在：{repo_path}")
+        registry = json.loads(plain(Path(__file__).with_name("devflow-tools.json")).read_bytes())
+        for prot in [Path(p).resolve() for p in (registry.get("protected") or []) if p]:
+            check(repo_path != prot and not repo_path.is_relative_to(prot) and not prot.is_relative_to(repo_path),
+                  f"目标仓库位于受保护目录内或包含受保护目录：{repo_path}")
+
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_OPTIONAL_LOCKS": "0",
+           "GIT_SSH_COMMAND": "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes",
+           "GIT_ASKPASS": "", "GCM_INTERACTIVE": "Never"}
+    deadline_ms = int(os.environ.get("DEVFLOW_TOOL_DEADLINE_MS", "0") or 0)
+    deadline = (deadline_ms / 1000.0) if deadline_ms else (time.time() + 55)
+
+    def git(*gargs, allow_fail=False):
+        rem = deadline - time.time()
+        if rem <= 0:
+            sys.exit(124)
+        try:
+            proc = subprocess.run(["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *gargs],
+                                  cwd=repo_path, env=env, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  timeout=rem, encoding="utf-8", errors="replace")
+        except subprocess.TimeoutExpired:
+            sys.exit(124)
+        if proc.returncode != 0 and not allow_fail:
+            detail = st.sanitize_text((proc.stderr or proc.stdout).strip(), 240)
+            raise RuntimeError(f"git {' '.join(gargs[:2])} 失败：{detail}")
+        return proc
+
+    top = _check_plain_tree(git("rev-parse", "--show-toplevel").stdout.strip())
+    check(top == repo_path, f"目标路径不是独立 Git 根目录：{repo_path} != {top}")
+    git_dir_raw = git("rev-parse", "--git-dir").stdout.strip()
+    git_dir = Path(git_dir_raw) if Path(git_dir_raw).is_absolute() else (repo_path / git_dir_raw)
+    has_conflict = any((git_dir / name).exists() for name in
+                       ("MERGE_HEAD", "REBASE_HEAD", "CHERRY_PICK_HEAD", "rebase-merge", "rebase-apply", "index.lock"))
+    current_branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    head_sha = git("rev-parse", "HEAD").stdout.strip()
+    refspec = f"refs/heads/{base_branch}:refs/remotes/{remote}/{base_branch}"
+    fetch_proc = git("fetch", "--no-tags", "--no-recurse-submodules", "--", remote, refspec, allow_fail=True)
+    fetch_ok = fetch_proc.returncode == 0
+    fetch_error = None if fetch_ok else st.sanitize_text((fetch_proc.stderr or fetch_proc.stdout).strip(), 200)
+    base_ref = f"refs/remotes/{remote}/{base_branch}"
+    base_proc = git("rev-parse", "--verify", base_ref, allow_fail=True)
+    check(base_proc.returncode == 0 and re.fullmatch("[0-9a-f]{40}", base_proc.stdout.strip()),
+          f"无法核实远程基准分支 {remote}/{base_branch}" + (f"（fetch: {fetch_error}）" if fetch_error else ""))
+    base_sha = base_proc.stdout.strip()
+    mb_proc = git("merge-base", "--all", "HEAD", base_ref, allow_fail=True)
+    mb_lines = [line.strip() for line in mb_proc.stdout.splitlines() if line.strip()]
+    check(mb_proc.returncode == 0 and len(mb_lines) == 1, f"无法确定唯一共同祖先：{mb_lines}")
+    merge_base = mb_lines[0]
+    status_lines = [l for l in git("status", "--porcelain=v1", "--untracked-files=all").stdout.splitlines() if l.strip()]
+    untracked = [l for l in git("ls-files", "--others", "--exclude-standard").stdout.splitlines() if l.strip()]
+    changed_files = [l for l in git("diff", "--no-ext-diff", "--no-textconv", "--name-only", merge_base, "--").stdout.splitlines() if l.strip()]
+    diff_stat = git("diff", "--no-ext-diff", "--no-textconv", "--stat", merge_base, "--").stdout.strip()
+    diff_full = git("diff", "--no-ext-diff", "--no-textconv", merge_base, "--").stdout
+    max_diff_bytes = 40960
+    diff_bytes = diff_full.encode("utf-8")
+    diff_truncated = len(diff_bytes) > max_diff_bytes
+    diff_text = diff_bytes[:max_diff_bytes].decode("utf-8", errors="ignore") if diff_truncated else diff_full
+    return {
+        "ok": True,
+        "repository_name": args.repo,
+        "path": str(repo_path),
+        "current_branch": current_branch,
+        "expected_branch": expected_branch,
+        "branch_matched": current_branch == expected_branch,
+        "head": head_sha,
+        "base_branch": f"{remote}/{base_branch}",
+        "base_sha": base_sha,
+        "merge_base": merge_base,
+        "fetch_ok": fetch_ok,
+        "fetch_error": fetch_error,
+        "has_conflict_state": has_conflict,
+        "status_lines": status_lines[:200],
+        "untracked_files": untracked[:200],
+        "changed_files": changed_files,
+        "diff_stat": diff_stat,
+        "diff": diff_text,
+        "diff_truncated": diff_truncated,
+    }
+
+
 def main():
     if hasattr(sys.stdin, "reconfigure"):
         sys.stdin.reconfigure(encoding="utf-8")
@@ -592,7 +701,10 @@ def main():
     gb.add_argument("workspace")
     gb.add_argument("--repo", required=True)
     gb.add_argument("--caller-dir")
-    for command in (fetch, report, api, gb):
+    rg = commands.add_parser("review-git", allow_abbrev=False)
+    rg.add_argument("workspace")
+    rg.add_argument("--repo", required=True)
+    for command in (fetch, report, api, gb, rg):
         command.add_argument("--execution-id")
     state_cmd = commands.add_parser("state")
     state_sub = state_cmd.add_subparsers(dest="state_action", required=True)
@@ -606,16 +718,17 @@ def main():
             return
         if args.action == "state":
             sys.exit(run_state(args))
-        if args.action in ("fetch", "report", "api-docs", "git-branch"):
+        if args.action in ("fetch", "report", "api-docs", "git-branch", "review-git"):
             if os.name == "nt":
                 bind_windows_job()
-            if args.action == "git-branch":
+            if args.action in ("git-branch", "review-git"):
                 script_dir = str(Path(__file__).resolve().parent)
                 if script_dir not in sys.path:
                     sys.path.insert(0, script_dir)
                 import devflow_state as st
                 try:
-                    print(json.dumps(prepare_branch(args), ensure_ascii=False))
+                    fn = prepare_branch if args.action == "git-branch" else review_git_snapshot
+                    print(json.dumps(fn(args), ensure_ascii=False))
                     return
                 except st.StateError as error:
                     print(json.dumps({"ok": False, "error_code": error.error_code, "message": str(error)},

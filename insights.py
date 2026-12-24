@@ -304,6 +304,8 @@ def analyze(db, root):
             agents[role]["tools"] += 1
             if name == "devflow_git_prepare_branch":
                 count_tool(git_ops[role, "安全建分支工具"], t)
+            elif name == "devflow_review_git_snapshot":
+                count_tool(git_ops[role, "评审只读快照"], t)
             elif t["git_op"]:
                 count_tool(git_ops[role, t["git_op"]], t)
             if name in ("grep", "glob") and t["search_area"]:
