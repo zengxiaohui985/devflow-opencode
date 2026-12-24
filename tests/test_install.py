@@ -113,6 +113,10 @@ class InstallTests(unittest.TestCase):
             if name == installer.PRIMARY:
                 self.assertIn("\n  edit: deny\n", header)
                 self.assertIn("  bash: deny", header)
+                self.assertIn('"*/03-review/*.html": deny', header)
+            if name == "devflow-development":
+                self.assertIn('"git diff --no-ext-diff --no-textconv *": allow', header)
+                self.assertIn('"git diff *--output*": deny', header)
             allowed = {
                 installer.PRIMARY: {"root", "state_init", "state_inspect", "state_dispatch",
                                     "state_record", "state_user_event", "state_repair_log"},

@@ -1999,5 +1999,32 @@ class StateMachineTests(unittest.TestCase):
         self.assertEqual(d_del2["current_stage"], "DELIVERY_RUNNING")
         self.assertTrue(st.load_state(ws / "task.json")["results"]["review"]["review_passed"])
 
+    def test_tweak_fast_path_inherits_previous_self_review(self):
+        ws = self.reviewed(False)
+        ins = self.run_state("inspect", ws)
+        repo_path = st.load_state(ws / "task.json")["repo_state"]["proxy-a"]["path"]
+        d_tweak = self.run_state("dispatch", ws, dict(
+            expected_revision=ins["revision"], agent="devflow-development", action="tweak", scope=["proxy-a"],
+        ))
+        self.assertTrue(d_tweak["fast_path"])
+        # 仅传 static_check、省略 self_review 与 compilation/unit_test，状态机自动沿用上轮已通过证据
+        r_tweak = self.run_state("record", ws, dict(
+            expected_revision=d_tweak["revision"], execution_id=d_tweak["execution_id"], agent="devflow-development",
+            result=dict(
+                status="completed", requirement_id="72474", summary="仅微调日志",
+                ready_for_review=True, design_differences=[],
+                repositories=[dict(
+                    name="proxy-a", path=repo_path, development_branch="story_72474_dup",
+                    current_branch="story_72474_dup", status="completed", changed=True, changed_this_round=True,
+                    validation=dict(static_check=dict(status="passed", evidence="局部日志核对通过")),
+                    blockers=[],
+                )],
+            ),
+        ))
+        self.assertEqual(r_tweak["status"], "active")
+        repo_state = st.load_state(ws / "task.json")["repo_state"]["proxy-a"]
+        self.assertEqual(repo_state["self_review"]["code_quality"]["inherited_from"], "previous_dev")
+        self.assertEqual(repo_state["validation"]["compilation"]["inherited_from"], "previous_dev")
+
 if __name__ == "__main__":
     unittest.main()

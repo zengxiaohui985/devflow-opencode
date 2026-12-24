@@ -1402,6 +1402,13 @@ def cmd_dispatch(workspace_path, configured_root_fn, plain_fn):
             "status": state["status"],
             "execution_id": exec_id,
             "trusted_task_id": trusted_id,
+            "fast_path": bool(
+                agent == "devflow-development"
+                and (payload.get("action") == "tweak")
+                and scope
+                and all(isinstance(state["repo_state"].get(n, {}).get("self_review"), dict)
+                        and state["repo_state"][n].get("dev_status") == "completed" for n in scope)
+            ),
             "design_scope": state.get("design_scope"),
             "design_handoff": design_handoff,
             "review_api_contract_impact": (state["results"].get("review") or {}).get("api_contract_impact"),
@@ -2136,8 +2143,25 @@ def cmd_record(workspace_path, configured_root_fn, plain_fn):
                 cur["current_branch"] = r.get("current_branch")
                 cur["changed"] = r.get("changed")
                 cur["changed_this_round"] = r.get("changed_this_round")
-                cur["validation"] = r.get("validation")
-                cur["self_review"] = r.get("self_review")
+                is_tweak = in_flight.get("action") == "tweak"
+                new_val = r.get("validation")
+                if is_tweak and isinstance(cur.get("validation"), dict):
+                    merged_val = dict(new_val) if isinstance(new_val, dict) else {}
+                    for vkey in ("compilation", "unit_test"):
+                        if vkey not in merged_val and isinstance(cur["validation"].get(vkey), dict):
+                            merged_val[vkey] = {**cur["validation"][vkey], "inherited_from": "previous_dev"}
+                    cur["validation"] = merged_val
+                else:
+                    cur["validation"] = new_val
+                new_sr = r.get("self_review")
+                if is_tweak and isinstance(cur.get("self_review"), dict):
+                    merged_sr = dict(new_sr) if isinstance(new_sr, dict) else {}
+                    for skey in ("requirement_coverage", "design_consistency", "code_quality", "security"):
+                        if skey not in merged_sr and isinstance(cur["self_review"].get(skey), dict):
+                            merged_sr[skey] = {**cur["self_review"][skey], "inherited_from": "previous_dev"}
+                    cur["self_review"] = merged_sr
+                else:
+                    cur["self_review"] = new_sr
                 cur["dev_blockers"] = r.get("blockers")
             if ready:
                 differences = result.get("design_differences", [])

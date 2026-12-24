@@ -2,7 +2,7 @@
 
 从业务仓库启动 OpenCode，选择 `devflow-orchestrator`。总指挥协调需求提取、设计、开发、评审和交付。核查设计和授权 Git 提交是两个独立的人工节点。
 
-**验收基线 `main`** · 6 个角色、8 个 Skill、13 个结构化工具。Windows 真机验收尚未完成。见[文档中心](docs/README.md)。
+**验收基线 `main`** · 6 个角色、8 个 Skill、14 个结构化工具。Windows 真机验收尚未完成。见[文档中心](docs/README.md)。
 
 ![系统架构](docs/图示/01-系统架构.svg)
 

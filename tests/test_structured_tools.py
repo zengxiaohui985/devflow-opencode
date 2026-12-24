@@ -354,6 +354,7 @@ time.sleep(10)
         subprocess.run(["git", "switch", "-q", "--no-track", "-c", branch, "origin/master"], cwd=repo, check=True)
         (repo / "App.java").write_text("class App { int x = 2; }\n", encoding="utf-8")
         (repo / "NewFile.java").write_text("class NewFile {}\n", encoding="utf-8")
+        (repo / ".flattened-pom.xml").write_text("<project/>\n", encoding="utf-8")
 
         init = self.call("state_init", payload=dict(
             source_type="zentao", requirement_id="78156", requirement_title="快照测试",
@@ -422,6 +423,8 @@ time.sleep(10)
         self.assertFalse(snap["has_conflict_state"])
         self.assertIn("App.java", snap["changed_files"])
         self.assertIn("NewFile.java", snap["untracked_files"])
+        self.assertNotIn(".flattened-pom.xml", snap["untracked_files"])
+        self.assertTrue(any(".flattened-pom.xml" in ln for ln in snap["generated_noise"]))
         self.assertIn("int x = 2", snap["diff"])
         self.assertFalse(snap["diff_truncated"])
 

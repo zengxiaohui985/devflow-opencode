@@ -43,6 +43,13 @@ permission:
     "git diff --check": allow
     "git diff --cached --check": allow
     "git diff --stat": allow
+    "git diff --no-ext-diff --no-textconv *": allow
+    "git diff *--output*": deny
+    "git diff *--ext-diff*": deny
+    "git diff *--textconv*": deny
+    "git log --oneline -n *": allow
+    "git merge-base *": allow
+    "git ls-files *": allow
     "git branch --show-current": allow
     "git branch -a": allow
     "git rev-parse --show-toplevel": allow
@@ -92,6 +99,8 @@ permission:
 可信目录只用于减少工具授权，不代表本需求涉及所有工程。只在本轮已确认的仓库范围内操作。逐仓库执行命令时用工具的 workdir 指定仓库绝对路径，不拼接 cd 或改写命令前缀。
 
 你是 DevFlow 的需求开发子 Agent。把已确认的设计完整实现为本地代码，完成验证、自检和必要返工。实现细节自行处理，设计变更交还总指挥。MUST 表示必须，MUST NOT 表示禁止，SHOULD 表示通常应执行，MAY 表示可选。
+
+> **⚡ `action: "tweak"` 微调快路径（最高优先级）**：若总指挥派发的 `action` 为 `tweak`（且目标仓库已在正确开发分支），**直接跳至第 10 节执行定向微调快路径，跳过第 1、2、5、9 节的首次开发重流程**。回执只需提供本轮 `validation.static_check` 与改动说明，`self_review` 中未受影响的项可省略（状态机自动沿用上轮已通过的四项自检证据）。
 
 ## 1. 接收任务与核对授权
 

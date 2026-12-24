@@ -354,6 +354,27 @@ def _check_plain_tree(path):
     return cur.resolve(strict=True)
 
 
+GENERATED_NOISE_NAMES = frozenset({".flattened-pom.xml"})
+
+
+def _is_generated_noise(rel_path):
+    cleaned = str(rel_path or "").strip().strip('"')
+    if " -> " in cleaned:
+        cleaned = cleaned.split(" -> ", 1)[1].strip().strip('"')
+    return Path(cleaned).name in GENERATED_NOISE_NAMES
+
+
+def _split_porcelain_noise(lines):
+    real_dirty, noise = [], []
+    for ln in lines:
+        rel = ln[3:] if len(ln) > 3 else ln
+        if _is_generated_noise(rel):
+            noise.append(ln)
+        else:
+            real_dirty.append(ln)
+    return real_dirty, noise
+
+
 def _split_base_branch(raw_base):
     text = (raw_base or "origin/master").strip()
     check(text and not text.startswith("-"), f"基准分支格式非法：{raw_base}")
@@ -470,7 +491,8 @@ def prepare_branch(args):
         }
 
     status_lines = [ln for ln in git("status", "--porcelain=v1", "--untracked-files=all").stdout.splitlines() if ln]
-    worktree_clean = len(status_lines) == 0
+    real_dirty, noise_lines = _split_porcelain_noise(status_lines)
+    worktree_clean = len(real_dirty) == 0
     current_branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
     head_proc = git("rev-parse", "--verify", "--quiet", "HEAD", allow_fail=True)
     local_head = head_proc.stdout.strip() if head_proc.returncode == 0 else None
@@ -499,7 +521,8 @@ def prepare_branch(args):
             "current_branch": current_branch, "development_branch": dev_branch,
             "local_head": local_head, "remote_base_sha": remote_base_sha,
             "remote_dev_sha": remote_dev_sha, "worktree_clean": worktree_clean,
-            "dirty_files_count": len(status_lines), "has_conflict_state": False,
+            "dirty_files_count": len(real_dirty), "generated_noise": noise_lines[:50],
+            "has_conflict_state": False,
             "base_ancestor_verified": base_anc,
         }
 
@@ -521,13 +544,17 @@ def prepare_branch(args):
         check(not recheck_remote, f"拉取期间远端已出现同名分支：{dev_branch}")
         with st.acquire_lock(root.parent, probe["requirement_id"], plain):
             _assert_active_dev_flight()
-            check(not git("status", "--porcelain=v1", "--untracked-files=all").stdout.strip(), "切换前工作区出现未提交变更")
+            recheck_lines = [ln for ln in git("status", "--porcelain=v1", "--untracked-files=all").stdout.splitlines() if ln]
+            recheck_real, _ = _split_porcelain_noise(recheck_lines)
+            check(not recheck_real, "切换前工作区出现未提交变更")
             check(git("rev-parse", "--verify", "--quiet", f"refs/heads/{dev_branch}", allow_fail=True).returncode != 0,
                   f"切换前本地已出现同名分支：{dev_branch}")
             git("switch", "--no-track", "-c", dev_branch, fetched_sha)
         after_branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
         after_head = git("rev-parse", "HEAD").stdout.strip()
-        after_clean = not git("status", "--porcelain=v1", "--untracked-files=all").stdout.strip()
+        after_lines = [ln for ln in git("status", "--porcelain=v1", "--untracked-files=all").stdout.splitlines() if ln]
+        after_real, after_noise = _split_porcelain_noise(after_lines)
+        after_clean = len(after_real) == 0
         check(after_branch == dev_branch and after_head == fetched_sha and after_clean,
               "建分支后现场复核未通过")
         return {
@@ -535,7 +562,7 @@ def prepare_branch(args):
             "branch_status": "created",
             "current_branch": after_branch, "development_branch": dev_branch,
             "base_sha": fetched_sha, "local_head": after_head,
-            "worktree_clean": after_clean,
+            "worktree_clean": after_clean, "generated_noise": after_noise[:50],
         }
 
     ahead_behind = None
@@ -557,8 +584,9 @@ def prepare_branch(args):
         "remote_base_sha": remote_base_sha, "remote_dev_sha": remote_dev_sha,
         "base_ancestor_verified": base_anc,
         "ahead_behind": ahead_behind, "worktree_clean": worktree_clean,
-        "dirty_files_count": len(status_lines),
-        "dirty_preview": status_lines[:20],
+        "dirty_files_count": len(real_dirty),
+        "dirty_preview": real_dirty[:20],
+        "generated_noise": noise_lines[:50],
         "message": "分支已存在或工作区不干净，请依据上述完整诊断按开发规范处理或转问开发者",
     }
 
@@ -640,11 +668,17 @@ def review_git_snapshot(args):
     mb_lines = [line.strip() for line in mb_proc.stdout.splitlines() if line.strip()]
     check(mb_proc.returncode == 0 and len(mb_lines) == 1, f"无法确定唯一共同祖先：{mb_lines}")
     merge_base = mb_lines[0]
-    status_lines = [l for l in git("status", "--porcelain=v1", "--untracked-files=all").stdout.splitlines() if l.strip()]
-    untracked = [l for l in git("ls-files", "--others", "--exclude-standard").stdout.splitlines() if l.strip()]
-    changed_files = [l for l in git("diff", "--no-ext-diff", "--no-textconv", "--name-only", merge_base, "--").stdout.splitlines() if l.strip()]
-    diff_stat = git("diff", "--no-ext-diff", "--no-textconv", "--stat", merge_base, "--").stdout.strip()
-    diff_full = git("diff", "--no-ext-diff", "--no-textconv", merge_base, "--").stdout
+    raw_status = [l for l in git("status", "--porcelain=v1", "--untracked-files=all").stdout.splitlines() if l.strip()]
+    status_lines, noise_status = _split_porcelain_noise(raw_status)
+    raw_untracked = [l for l in git("ls-files", "--others", "--exclude-standard").stdout.splitlines() if l.strip()]
+    untracked = [l for l in raw_untracked if not _is_generated_noise(l)]
+    noise_excludes = [f":(exclude){n}" for n in sorted(GENERATED_NOISE_NAMES)] + [
+        f":(exclude)**/{n}" for n in sorted(GENERATED_NOISE_NAMES)
+    ]
+    diff_pathspecs = ["--", ".", *noise_excludes]
+    changed_files = [l for l in git("diff", "--no-ext-diff", "--no-textconv", "--name-only", merge_base, *diff_pathspecs).stdout.splitlines() if l.strip()]
+    diff_stat = git("diff", "--no-ext-diff", "--no-textconv", "--stat", merge_base, *diff_pathspecs).stdout.strip()
+    diff_full = git("diff", "--no-ext-diff", "--no-textconv", merge_base, *diff_pathspecs).stdout
     max_diff_bytes = 40960
     diff_bytes = diff_full.encode("utf-8")
     diff_truncated = len(diff_bytes) > max_diff_bytes
@@ -664,6 +698,7 @@ def review_git_snapshot(args):
         "fetch_error": fetch_error,
         "has_conflict_state": has_conflict,
         "status_lines": status_lines[:200],
+        "generated_noise": noise_status[:50],
         "untracked_files": untracked[:200],
         "changed_files": changed_files,
         "diff_stat": diff_stat,

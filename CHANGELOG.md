@@ -1,5 +1,12 @@
 # DevFlow 变更记录
 
+## 未发布 · 设计精简、微调快路径、评审只读快照与评审后人工核对
+
+- 确立全套 Skill 铁律：Java/安全/日志规范仅约束本次新增代码与实质修改的逻辑块，严禁顺手整改调用链上的历史 Controller 或历史第三方调用；设计文档聚焦范围、契约、业务规则与兜底边界，不再贴大段源码或写死日志文案。
+- 区分设计级变更与代码实现级微调：代码微调通过 `action: "tweak"` 直派 `devflow-development` 快路径（跳过首次开发重流程，自动沿用上轮已通过的四项自检证据并标 `inherited_from`），不再退回设计；新增开发者显式授权跳过复评通道（`skip_re_review`，支持事前与进入交付时事后授权，初评不可跳过）。
+- 有代码改动的评审通过后先停下等待开发者核对本地代码，确认无误再自动进入非 Git 交付；新增第 14 个结构化工具 `devflow_review_git_snapshot` 一次性只读获取评审仓库 Git 状态与净差异，评审大文件改为局部读并跳过旧 HTML 全文读取。
+- 全角色开放 `reset_session: true`；权限层禁止总指挥读取 `*/03-review/*.html`；放宽开发角色只读 Git 命令白名单；`prepare_branch` 与 `review_git_snapshot` 内置 `.flattened-pom.xml` 构建噪声过滤（`generated_noise`）。
+
 ## 未发布 · 范围前置、安全建分支、接口三态与性能统计增强
 
 - 需求提取输出结构化候选功能点，范围对齐前置至设计之前（`confirm_design_scope` 硬门禁），支持结构化批量问答与设计会话受控重建（`reset_session` + `design_handoff`），消除跨工程全盘盲搜。
